@@ -10,6 +10,7 @@
     "bridge.js",
     "cloudflared.js",
     "cli-port.js",
+    "tunnel-manager.js",
     "bridge.bat",
     "secure-folder-mcp/server.js",
     "secure-folder-mcp/attach-input.js",
@@ -28,7 +29,8 @@
     "test:attach": "node --test secure-folder-mcp/test_attach_input.js",
     "test:policy": "node --test secure-folder-mcp/test_command_policy.js",
     "test:cli": "node --test cli-port.test.js",
-    "test:cloudflared": "node --test cloudflared.test.js"
+    "test:cloudflared": "node --test cloudflared.test.js",
+    "test:tunnel": "node --test tunnel-manager.test.js"
   },
   "keywords": [
     "mcp",

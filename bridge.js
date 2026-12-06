@@ -34,6 +34,7 @@ const {
   choosePort: resolveBridgePort
 } = require('./cli-port');
 const { ensureCloudflaredBinary } = require('./cloudflared');
+const { createTunnelManager } = require('./tunnel-manager');
 
 // Lando Norris Signature LN4 Palette (#D2FF00 + Charcoal Grays)
 const C = {
@@ -445,7 +446,8 @@ let cliOptions;
 try {
   cliOptions = parseCliArgs(process.argv.slice(2), process.env);
 } catch (err) {
-  console.error('\n' + C.redBold + '● [INVALID PORT] ' + C.reset + err.message + '\n');
+  const errTag = /port/i.test(err.message) ? '● [INVALID PORT] ' : '● [INVALID OPTION] ';
+  console.error('\n' + C.redBold + errTag + C.reset + err.message + '\n');
   process.exit(1);
 }
 if (cliOptions.showHelp) {
@@ -456,6 +458,7 @@ if (cliOptions.showHelp) {
 const isLaunchFromBat = cliOptions.isLaunchFromBat;
 const subcommand = cliOptions.subcommand;
 const bridgeConfig = readBridgeConfig();
+const useNamedTunnel = Boolean(bridgeConfig.tunnelToken);
 let activeProjectDir = cliOptions.projectArg ? path.resolve(cliOptions.projectArg) : null;
 let mcpTunnelUrl = '';
 // Numeric semver compare: >0 if a is newer than b. Pre-release tags count as older.
@@ -511,7 +514,11 @@ function checkForUpdates() {
 }
 
 let serverProcess = null;
-let tunnelProcess = null;
+let tunnelManager = null;
+let tunnelStatus = 'starting'; // starting | online | reconnecting | down
+let tunnelDownReason = '';
+let confirmingTunnelReset = false;
+let tunnelRecoveryNotice = null; // null | { reason, fullUrl, copied, isNamedTunnel }
 let showLiveLogs = false;
 let flashNotification = '';
 let flashTimer = null;
@@ -2067,7 +2074,7 @@ function selectDirectoryInteractive(startDir) {
           }
         } else if (key.ctrl && key.name === 'c') {
           cleanup();
-          cleanupAndExit();
+          void cleanupAndExit().catch(() => process.exit(0));
           return;
         } else if (key.name === 'escape') {
           cleanup();
@@ -2114,7 +2121,16 @@ function wrapPlain(text, width, maxLines) {
 // =========================================================================
 
 function buildApprovalBannerLines(barWidth, divider) {
-  if (approvalQueue.length === 0) return [];
+  if (approvalQueue.length === 0) {
+    if (tunnelStatus === 'down' || tunnelStatus === 'reconnecting') {
+      const reasonHint = tunnelDownReason ? ` (${tunnelDownReason})` : '';
+      return [
+        `  ${C.redBold}● TUNNEL DOWN${C.reset} ${C.white}Public link unreachable${reasonHint}. Return to dashboard ([Esc]) to reprovision.${C.reset}`,
+        divider
+      ];
+    }
+    return [];
+  }
   const req = approvalQueue[0];
   const more = approvalQueue.length > 1 ? ` ${C.slate}(+${approvalQueue.length - 1} waiting)${C.reset}` : '';
   const out = [];
@@ -2904,6 +2920,7 @@ function buildHelpLines(barWidth) {
   section('MAIN DASHBOARD SHORTCUTS');
   item('[C]', 'Copy authenticated MCP URL to clipboard.');
   item('[T]', 'Copy Bearer auth token to clipboard.');
+  item('[R]', 'Regenerate a new ephemeral tunnel link (or reconnect named tunnel).');
   item('[D]', 'Switch sandboxed project folder.');
   item('[L]', 'Toggle live traffic & tool logs.');
   item('[M]', 'Change approval mode (1–4).');
@@ -3026,7 +3043,10 @@ function renderDashboard() {
   let badge;
   if (serverStatus === 'failed') badge = `${C.redBold}● STATUS: SERVER DOWN${C.reset}`;
   else if (serverStatus === 'restarting') badge = `${C.redBold}● STATUS: RESTARTING${C.reset}`;
-  else if (serverStatus !== 'online' || !mcpTunnelUrl || !tunnelAlive) badge = `${C.slate}● STATUS: CONNECTING${C.reset}`;
+  else if (serverStatus !== 'online') badge = `${C.slate}● STATUS: CONNECTING${C.reset}`;
+  else if (tunnelStatus === 'down') badge = `${C.redBold}● STATUS: TUNNEL DOWN${C.reset}`;
+  else if (tunnelStatus === 'reconnecting') badge = `${C.cyanBold}● STATUS: RECONNECTING${C.reset}`;
+  else if (!mcpTunnelUrl || !tunnelAlive || tunnelStatus !== 'online') badge = `${C.slate}● STATUS: CONNECTING${C.reset}`;
   else badge = `${C.voltBold}● STATUS: ONLINE${C.reset}`;
 
   const header = [];
@@ -3053,6 +3073,10 @@ function renderDashboard() {
     critical.push(`  ${C.redBold}● STOP BRIDGE?${C.reset} ${C.white}${wide ? 'This closes the MCP server and the tunnel. Connected AI chats lose access.' : 'Closes server + tunnel.'}${C.reset}`);
     critical.push(`    ${C.redBold}[Y]${C.reset} ${C.white}Yes, stop${C.reset}    ${C.voltBold}[N]${C.reset} ${C.white}No, keep running${C.reset}`);
     critical.push(divider);
+  } else if (confirmingTunnelReset) {
+    critical.push(`  ${C.redBold}● RENEW PUBLIC LINK?${C.reset} ${C.white}${wide ? 'Closes the current tunnel and creates a new URL. Active AI chats must re-paste the new URL.' : 'Replaces URL; chats disconnect.'}${C.reset}`);
+    critical.push(`    ${C.redBold}[Y]${C.reset} ${C.white}Yes, new link${C.reset}    ${C.voltBold}[N]${C.reset} ${C.white}Cancel${C.reset}`);
+    critical.push(divider);
   } else if (approvalQueue.length > 0) {
     const req = approvalQueue[0];
     const more = approvalQueue.length > 1 ? ` ${C.slate}(+${approvalQueue.length - 1} waiting)${C.reset}` : '';
@@ -3063,6 +3087,31 @@ function renderDashboard() {
     const left = Math.max(0, 90 - Math.floor((Date.now() - req.receivedAt) / 1000));
     critical.push(`    ${C.voltBold}[Y]${C.reset} ${C.white}Allow${C.reset}    ${C.redBold}[N]${C.reset} ${C.white}Deny${C.reset}    ${C.slate}(auto-deny in ${left}s)${C.reset}`);
     critical.push(divider);
+  } else if (tunnelStatus === 'down' || tunnelStatus === 'reconnecting') {
+    const reasonHint = tunnelDownReason ? ` (${tunnelDownReason})` : '';
+    critical.push(`  ${C.redBold}● TUNNEL DOWN${C.reset} ${C.white}${wide ? `Existing public link is unreachable${reasonHint}. Reprovisioning a new tunnel...` : 'Public link down. Reconnecting...'}${C.reset}`);
+    critical.push(`    ${C.voltBold}[R] / [Y]${C.reset} ${C.white}Reprovision now${C.reset}    ${C.slate}(or wait for auto-recovery)${C.reset}`);
+    critical.push(divider);
+  } else if (tunnelRecoveryNotice) {
+    const reasonHint = tunnelRecoveryNotice.reason ? ` (${tunnelRecoveryNotice.reason})` : '';
+    if (tunnelRecoveryNotice.isNamedTunnel) {
+      const copyLine = tunnelRecoveryNotice.copied
+        ? (wide ? 'Fixed MCP URL is online and auto-copied.' : 'Fixed tunnel reconnected & copied.')
+        : (wide ? 'Fixed MCP URL is online (press [C] to copy).' : 'Fixed tunnel reconnected.');
+      critical.push(`  ${C.voltBold}● TUNNEL RECONNECTED${C.reset} ${C.white}${wide ? `Previous tunnel dropped${reasonHint}. ${copyLine}` : copyLine}${C.reset}`);
+      if (!tunnelRecoveryNotice.copied) {
+        critical.push(`    ${C.redBold}Copy URL manually:${C.reset} ${C.cyanBold}${tunnelRecoveryNotice.fullUrl}${C.reset}`);
+      }
+    } else {
+      critical.push(`  ${C.voltBold}● NEW TUNNEL PROVISIONED${C.reset} ${C.white}${wide ? `Previous link went down${reasonHint}. Paste the new URL into your AI client.` : 'Old link went down. New URL ready!'}${C.reset}`);
+      if (tunnelRecoveryNotice.copied) {
+        critical.push(`    ${C.cyanBold}Auto-copied:${C.reset} ${C.white}${middleEllipsis(tunnelRecoveryNotice.fullUrl, Math.max(12, barWidth - 18))}${C.reset}`);
+      } else {
+        critical.push(`    ${C.redBold}Copy URL manually:${C.reset} ${C.cyanBold}${tunnelRecoveryNotice.fullUrl}${C.reset}`);
+      }
+    }
+    critical.push(`    ${C.voltBold}[C]${C.reset} ${C.white}Copy URL${C.reset}    ${C.voltBold}[R]${C.reset} ${C.white}New link${C.reset}    ${C.slate}[Esc] Dismiss${C.reset}`);
+    critical.push(divider);
   }
 
   // ---- Status lines (listed by priority; low-priority lines drop first on short windows) ----
@@ -3071,9 +3120,14 @@ function renderDashboard() {
   info.push({ p: 1, line: `${label('PROJECT')}${C.whiteBold}${project}${C.reset}` });
   if (mcpTunnelUrl) {
     const shown = `${mcpTunnelUrl}/mcp?token=${maskToken(bridgeAuthToken)}`;
-    info.push({ p: 1, line: `${label('MCP URL')}${C.cyanBold}${middleEllipsis(shown, valueWidth)}${C.reset}` });
+    const unreachableSuffix = (tunnelStatus === 'down' || tunnelStatus === 'reconnecting')
+      ? ` ${C.redBold}(unreachable)${C.reset}`
+      : '';
+    const maxUrlW = Math.max(6, valueWidth - (unreachableSuffix ? 14 : 0));
+    info.push({ p: 1, line: `${label('MCP URL')}${C.cyanBold}${middleEllipsis(shown, maxUrlW)}${C.reset}${unreachableSuffix}` });
   } else {
-    info.push({ p: 1, line: `${label('MCP URL')}${C.slate}Establishing secure tunnel...${C.reset}` });
+    const waitText = tunnelStatus === 'reconnecting' ? 'Reprovisioning new tunnel...' : 'Establishing secure tunnel...';
+    info.push({ p: 1, line: `${label('MCP URL')}${C.slate}${waitText}${C.reset}` });
   }
   const serverText = serverStatus === 'online' ? `${C.voltBold}RUNNING${C.reset} ${C.slate}on ${formatHostPort(bridgeHosts.listenHost, bridgePort)}${C.reset}`
     : serverStatus === 'failed' ? `${C.redBold}DOWN${C.reset} ${C.slate}(press [L] for logs)${C.reset}`
@@ -3100,6 +3154,7 @@ function renderDashboard() {
   const keyItems = [
     `${C.voltBold}[C]${C.reset} ${C.white}Copy MCP URL${C.reset}`,
     `${C.voltBold}[T]${C.reset} ${C.white}Copy Token${C.reset}`,
+    `${C.voltBold}[R]${C.reset} ${C.white}${useNamedTunnel ? 'Reconnect' : 'New Link'}${C.reset}`,
     `${C.voltBold}[D]${C.reset} ${C.white}Switch Folder${C.reset}`,
     `${C.voltBold}[L]${C.reset} ${C.white}Logs ${showLiveLogs ? C.voltBold + 'ON' : C.slate + 'OFF'}${C.reset}`,
     `${C.voltBold}[M]${C.reset} ${C.white}Mode ${modeInfo(approvalMode).name}${C.reset}`,
@@ -3138,7 +3193,7 @@ function renderDashboard() {
       divider
     );
   }
-  if (used() > rows && (critical.length || confirmingExit || choosingMode)) { infoLines = []; infoDivider = []; }
+  if (used() > rows && (critical.length || confirmingExit || choosingMode || confirmingTunnelReset)) { infoLines = []; infoDivider = []; }
   if (used() > rows && critical.length) {
     // One-line key help so the prompt's own keys stay visible.
     keys.splice(0, keys.length, `  ${C.voltBold}[Q]${C.reset} Exit`);
@@ -3236,7 +3291,6 @@ async function startBridge() {
   }
 
   // Step 3: Pick the port (only a stale Bridge server is ever stopped to free it)
-  const useNamedTunnel = Boolean(bridgeConfig.tunnelToken);
   const paintStartupFrame = (statusLine) => {
     const out = [];
     renderAsciiHeaderToOut(out, `${C.bgVolt} STARTING BRIDGE ${C.reset}`);
@@ -3321,73 +3375,116 @@ async function startBridge() {
   // Step 5: Start MCP Server in background (supervised: restarted automatically if it crashes)
   startServerProcess();
 
-  // Step 6: Start Cloudflare Tunnel (token mode uses a fixed public URL)
+  // Step 6: Start Cloudflare Tunnel with supervised recovery and periodic health checks.
+  const triggerTunnelRegenerate = async ({ reason = 'manual' } = {}) => {
+    try {
+      confirmingTunnelReset = false;
+      tunnelRecoveryNotice = null;
+      if (!tunnelManager) return;
+      if (!activeCloudflaredBin || !fs.existsSync(activeCloudflaredBin)) {
+        try {
+          activeCloudflaredBin = await ensureCloudflaredBinary({
+            scriptDir,
+            onStatus: (message) => setFlash(`  ${C.voltBold}● [TUNNEL]${C.reset} ${C.white}${message}${C.reset}`, 6000)
+          });
+        } catch (err) {
+          setFlash(`  ${C.redBold}● [TUNNEL]${C.reset} ${C.white}Could not locate cloudflared: ${err.message}${C.reset}`, 8000);
+          return;
+        }
+      }
+      setFlash(
+        `  ${C.cyanBold}● [TUNNEL]${C.reset} ${C.white}${useNamedTunnel ? 'Reconnecting fixed tunnel...' : 'Provisioning a new ephemeral link...'}${C.reset}`,
+        8000
+      );
+      await tunnelManager.regenerate({ reason });
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err);
+      pushLog(`Tunnel regeneration failed: ${msg}`);
+      setFlash(`  ${C.redBold}● [TUNNEL ERROR]${C.reset} ${C.white}${msg}${C.reset}`, 8000);
+    }
+  };
 
-  // Do not let an unrelated TUNNEL_TOKEN from the machine leak into Bridge's
-  // tunnel. Bridge uses only the token saved by `bridge setup`.
-  const tunnelEnv = { ...process.env };
-  delete tunnelEnv.TUNNEL_TOKEN;
-  delete tunnelEnv.TUNNEL_TOKEN_FILE;
-
-  if (useNamedTunnel) {
-    tunnelEnv.TUNNEL_TOKEN = bridgeConfig.tunnelToken;
-    mcpTunnelUrl = bridgeConfig.publicUrl;
-    tunnelProcess = spawn(activeCloudflaredBin, ['tunnel', '--no-autoupdate', 'run'], {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-      env: tunnelEnv
-    });
-    copyToClipboard(`${mcpTunnelUrl}/mcp?token=${bridgeAuthToken}`);
-    setFlash(`  ${C.voltBold}● [COPIED]${C.reset} ${C.white}Authenticated fixed MCP URL loaded into your clipboard! (Ctrl + V to paste)${C.reset}`);
-  } else {
-    tunnelProcess = spawn(activeCloudflaredBin, ['tunnel', '--no-autoupdate', '--url', `http://${formatHostPort(bridgeHosts.connectHost, bridgePort)}`], {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-      env: tunnelEnv
-    });
-  }
-
-  tunnelAlive = true;
-
-  const extractUrl = (text) => {
-    const match = text.match(/https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com/);
-    if (match && !mcpTunnelUrl) {
-      mcpTunnelUrl = match[0];
-      const fullUrl = `${mcpTunnelUrl}/mcp?token=${bridgeAuthToken}`;
-      copyToClipboard(fullUrl);
-      setFlash(`  ${C.voltBold}● [COPIED]${C.reset} ${C.white}Authenticated MCP URL loaded into your clipboard! (Ctrl + V to paste)${C.reset}`);
+  tunnelManager = createTunnelManager({
+    getCloudflaredBin: () => activeCloudflaredBin,
+    useNamedTunnel,
+    tunnelToken: bridgeConfig.tunnelToken,
+    fixedPublicUrl: bridgeConfig.publicUrl,
+    getConnectHost: () => bridgeHosts.connectHost,
+    getTunnelTargetHost: () => bridgeHosts.connectHost,
+    getPort: () => bridgePort,
+    getAuthToken: () => bridgeAuthToken,
+    isServerOnline: () => serverStatus === 'online',
+    formatHostPort,
+    healthCheckIntervalMs: cliOptions.tunnelHealthIntervalMs,
+    killTree,
+    onLog: (line) => {
+      pushLog(line);
+      if (showLiveLogs && !isNavigatingFolders && !isEstablishingTunnel) renderDashboard();
+    },
+    onStateChange: (state) => {
+      tunnelStatus = state.status;
+      tunnelAlive = state.alive;
+      mcpTunnelUrl = state.url;
+      if (state.status !== 'online') {
+        confirmingTunnelReset = false;
+        if ((state.status === 'down' || state.status === 'reconnecting') && !tunnelDownReason && state.lastError) {
+          tunnelDownReason = state.lastError;
+        }
+      }
+      if (!isNavigatingFolders && !isEstablishingTunnel) renderDashboard();
+    },
+    onTunnelDown: ({ previousUrl, reason }) => {
+      confirmingTunnelReset = false;
+      tunnelDownReason = reason || 'Tunnel disconnected';
+      tunnelRecoveryNotice = null;
+      pushLog(`TUNNEL DOWN: ${tunnelDownReason}${previousUrl ? ` (${previousUrl})` : ''}`);
+      if (!isNavigatingFolders && !isEstablishingTunnel) {
+        setFlash(
+          `  ${C.redBold}● [TUNNEL DOWN]${C.reset} ${C.white}Existing link went down (${tunnelDownReason}). Reprovisioning...${C.reset}`,
+          8000
+        );
+      }
+    },
+    onTunnelReady: ({ url, isManual, isRecovery }) => {
+      const priorDownReason = tunnelDownReason;
+      tunnelDownReason = '';
+      const fullUrl = `${url}/mcp?token=${bridgeAuthToken}`;
+      const copied = copyToClipboard(fullUrl);
+      if (isRecovery && !isEstablishingTunnel) {
+        tunnelRecoveryNotice = {
+          reason: priorDownReason || 'tunnel dropped',
+          fullUrl,
+          copied,
+          isNamedTunnel: useNamedTunnel
+        };
+        if (useNamedTunnel) {
+          setFlash(`  ${C.voltBold}● [RECONNECTED]${C.reset} ${C.white}Fixed MCP URL is back online${copied ? ' and copied to clipboard!' : '.'}${C.reset}`, 8000);
+        } else if (copied) {
+          setFlash(`  ${C.voltBold}● [NEW TUNNEL PROVISIONED]${C.reset} ${C.white}Previous link went down. New MCP URL auto-copied!${C.reset}`, 10000);
+        } else {
+          setFlash(`  ${C.redBold}● [NEW TUNNEL — NO CLIPBOARD]${C.reset} ${C.white}Copy new URL: ${C.cyanBold}${fullUrl}${C.reset}`, 15000);
+        }
+      } else if (isManual) {
+        tunnelRecoveryNotice = null;
+        if (useNamedTunnel) {
+          setFlash(`  ${C.voltBold}● [RECONNECTED]${C.reset} ${C.white}Fixed MCP URL reconnected${copied ? ' and copied to clipboard!' : '.'}${C.reset}`, 6000);
+        } else if (copied) {
+          setFlash(`  ${C.voltBold}● [NEW LINK COPIED]${C.reset} ${C.white}New ephemeral MCP URL loaded into clipboard! Paste into your AI client.${C.reset}`, 8000);
+        } else {
+          setFlash(`  ${C.redBold}● [NO CLIPBOARD]${C.reset} ${C.white}Copy new URL manually: ${C.cyanBold}${fullUrl}${C.reset}`, 15000);
+        }
+      } else if (copied) {
+        setFlash(
+          `  ${C.voltBold}● [COPIED]${C.reset} ${C.white}${useNamedTunnel ? 'Authenticated fixed MCP URL' : 'Authenticated MCP URL'} loaded into your clipboard! (Ctrl + V to paste)${C.reset}`
+        );
+      } else {
+        setFlash(`  ${C.redBold}● [NO CLIPBOARD]${C.reset} ${C.white}Copy manually: ${C.cyanBold}${fullUrl}${C.reset}`, 15000);
+      }
       if (!isNavigatingFolders && !isEstablishingTunnel) renderDashboard();
     }
-  };
-
-  const appendTunnelLog = (text) => {
-    text.split('\n').filter(l => l.trim()).forEach(l => {
-      recentLogs.push(`${C.slate}[${new Date().toLocaleTimeString()}] cloudflared ${l}${C.reset}`);
-      if (recentLogs.length > 50) recentLogs.shift();
-    });
-    if (showLiveLogs && !isNavigatingFolders && !isEstablishingTunnel) renderDashboard();
-  };
-
-  if (useNamedTunnel) {
-    tunnelProcess.stderr.on('data', chunk => appendTunnelLog(chunk.toString()));
-  } else {
-    tunnelProcess.stdout.on('data', chunk => extractUrl(chunk.toString()));
-    tunnelProcess.stderr.on('data', chunk => extractUrl(chunk.toString()));
-  }
-
-  tunnelProcess.on('error', (err) => {
-    setFlash(`  ${C.redBold}● [TUNNEL]${C.reset} ${C.white}Could not start cloudflared: ${err.message}${C.reset}`, 8000);
   });
 
-  tunnelProcess.on('exit', (code, signal) => {
-    tunnelAlive = false;
-    if (isShuttingDown) return;
-    if (code !== 0 && !isNavigatingFolders) {
-      setFlash(`  ${C.redBold}● [TUNNEL]${C.reset} ${C.white}cloudflared exited (${code ?? signal}). Check the token and public hostname.${C.reset}`, 8000);
-    } else {
-      renderDashboard();
-    }
-  });
+  tunnelManager.start();
 
   // Step 6: Full Quantum Tunnel Creation Animation (directly replaces the tunnel creation wait time!)
   await playTunnelCreationAnimation(() => mcpTunnelUrl, 2500, 20000);
@@ -3422,7 +3519,7 @@ async function startBridge() {
   // mouse reports are cut out of the input before readline sees it.
   function onMouseDown(button, x, y) {
     if (button !== 0) return; // left button only
-    if (isNavigatingFolders || isEstablishingTunnel || isShuttingDown || confirmingExit || choosingMode) return;
+    if (isNavigatingFolders || isEstablishingTunnel || isShuttingDown || confirmingExit || choosingMode || confirmingTunnelReset) return;
     const onButton = menuButtonHit && y === menuButtonHit.row && x >= menuButtonHit.from && x <= menuButtonHit.to;
     if (overviewView === 'menu') {
       const box = menuBoxHit;
@@ -3496,10 +3593,28 @@ async function startBridge() {
       // A second Ctrl+C while asking exits immediately (emergency stop).
       if (confirmingExit) {
         if (keyName === 'y' || (key.ctrl && key.name === 'c')) {
-          cleanupAndExit();
+          void cleanupAndExit().catch(() => process.exit(0));
         } else if (keyName === 'n' || key.name === 'escape' || keyName === 'q') {
           confirmingExit = false;
           setFlash(`  ${C.voltBold}● [CANCELLED]${C.reset} ${C.white}Bridge keeps running.${C.reset}`, 2500);
+        }
+        return;
+      }
+
+      // Tunnel reset confirmation: Y confirms new ephemeral link, N/Esc/R cancels.
+      if (confirmingTunnelReset) {
+        if (keyName === 'y') {
+          confirmingTunnelReset = false;
+          triggerTunnelRegenerate({ reason: 'manual' }).catch((err) => {
+            setFlash(`  ${C.redBold}● [TUNNEL ERROR]${C.reset} ${C.white}${err.message}${C.reset}`, 8000);
+          });
+        } else if (keyName === 'n' || key.name === 'escape' || keyName === 'r') {
+          confirmingTunnelReset = false;
+          setFlash(`  ${C.slate}● [CANCELLED]${C.reset} ${C.white}Keeping current tunnel link.${C.reset}`, 2500);
+        } else if ((key.ctrl && key.name === 'c') || keyName === 'q') {
+          confirmingTunnelReset = false;
+          confirmingExit = true;
+          renderDashboard();
         }
         return;
       }
@@ -4065,6 +4180,19 @@ async function startBridge() {
         return;
       }
 
+      if (tunnelRecoveryNotice && (key.name === 'escape' || key.name === 'return')) {
+        tunnelRecoveryNotice = null;
+        renderDashboard();
+        return;
+      }
+
+      if ((tunnelStatus === 'down' || tunnelStatus === 'reconnecting') && keyName === 'y' && !key.ctrl && !key.meta) {
+        triggerTunnelRegenerate({ reason: 'manual' }).catch((err) => {
+          setFlash(`  ${C.redBold}● [TUNNEL ERROR]${C.reset} ${C.white}${err.message}${C.reset}`, 8000);
+        });
+        return;
+      }
+
       if (keyName === 'c') {
         if (mcpTunnelUrl) {
           const fullUrl = `${mcpTunnelUrl}/mcp?token=${bridgeAuthToken}`;
@@ -4075,7 +4203,16 @@ async function startBridge() {
             setFlash(`  ${C.redBold}● [NO CLIPBOARD]${C.reset} ${C.white}Copy manually: ${C.cyanBold}${fullUrl}${C.reset}`, 15000);
           }
         } else {
-          setFlash(`  ${C.slate}● [WAIT]${C.reset} ${C.white}Tunnel is still establishing... please wait.${C.reset}`);
+          setFlash(`  ${C.slate}● [WAIT]${C.reset} ${C.white}Tunnel is establishing... please wait.${C.reset}`);
+        }
+      } else if (keyName === 'r' && !key.ctrl && !key.meta) {
+        if (!useNamedTunnel && tunnelStatus === 'online' && mcpTunnelUrl) {
+          confirmingTunnelReset = true;
+          renderDashboard();
+        } else {
+          triggerTunnelRegenerate({ reason: 'manual' }).catch((err) => {
+            setFlash(`  ${C.redBold}● [TUNNEL ERROR]${C.reset} ${C.white}${err.message}${C.reset}`, 8000);
+          });
         }
       } else if (keyName === 't') {
         if (copyToClipboard(bridgeAuthToken)) {
@@ -4124,9 +4261,13 @@ function killTree(child) {
   }
 }
 
-function cleanupAndExit() {
+async function cleanupAndExit() {
   if (isShuttingDown) return;
   isShuttingDown = true;
+  if (serverRestartTimer) {
+    clearTimeout(serverRestartTimer);
+    serverRestartTimer = null;
+  }
   process.stdout.write('\x1b[?1000l\x1b[?1006l\x1b[?7h\x1b[?1049l\x1b[?25h');
   process.stdout.write('\n\n' + C.voltBold + 'Stopping Bridge and releasing ports...' + C.reset + '\n');
   if (serverProcess) {
@@ -4134,13 +4275,25 @@ function cleanupAndExit() {
     try { serverProcess.send({ type: 'shutdown' }); } catch (e) {}
     killTree(serverProcess);
   }
-  killTree(tunnelProcess);
+  if (tunnelManager) {
+    // shutdown() synchronously invokes killTree() on any active cloudflared child;
+    // wait briefly for clean exit without risking a hung terminal exit.
+    await Promise.race([
+      tunnelManager.shutdown().catch(() => {}),
+      new Promise(resolve => setTimeout(resolve, 350))
+    ]);
+  }
   console.log(C.voltBold + '● [STOPPED] Bridge stopped cleanly. Goodbye!\n' + C.reset);
   process.exit(0);
 }
 
-process.on('SIGINT', cleanupAndExit);
-process.on('SIGTERM', cleanupAndExit);
+const handleExitSignal = () => {
+  if (isShuttingDown) process.exit(0);
+  void cleanupAndExit().catch(() => process.exit(0));
+};
+
+process.on('SIGINT', handleExitSignal);
+process.on('SIGTERM', handleExitSignal);
 
 process.on('uncaughtException', (err) => {
   process.stdout.write('\x1b[?1000l\x1b[?1006l\x1b[?7h\x1b[?1049l\x1b[?25h');

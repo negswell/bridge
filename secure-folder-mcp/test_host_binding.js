@@ -35,18 +35,21 @@ async function freePort() {
   }
 }
 
-function statusRequest(port, authenticated) {
+function statusRequest(port, authenticated, extraHeaders = {}) {
   return new Promise((resolve, reject) => {
     // An absolute deadline also bounds connect time and trickling responses.
     const timer = setTimeout(() => {
       request.destroy(new Error('GET /api/status timed out'));
     }, REQUEST_TIMEOUT_MS);
+    const headers = authenticated
+      ? { Authorization: `Bearer ${TOKEN}`, ...extraHeaders }
+      : { ...extraHeaders };
     const request = http.get({
       host: '127.0.0.1',
       port,
       path: '/api/status',
       agent: false,
-      headers: authenticated ? { Authorization: `Bearer ${TOKEN}` } : {}
+      headers
     }, response => {
       let body = '';
       response.setEncoding('utf8');
@@ -165,6 +168,16 @@ net.Server.prototype.emit = function (event, ...args) {
     const authenticated = await statusRequest(port, true);
     assert.equal(authenticated.statusCode, 200, 'A valid Bearer token must be accepted');
     assert.equal(JSON.parse(authenticated.body).status, 'online');
+
+    // Silent health probes require valid auth and omit noisy [HTTP] log lines.
+    const unauthProbe = await statusRequest(port, false, { 'X-Bridge-Health-Probe': '1' });
+    assert.equal(unauthProbe.statusCode, 401, 'Unauthenticated health probe must still be rejected');
+    const silentProbe = await statusRequest(port, true, { 'X-Bridge-Health-Probe': '1' });
+    assert.equal(silentProbe.statusCode, 200, 'Authenticated health probe must succeed');
+    assert.equal(JSON.parse(silentProbe.body).status, 'online');
+    const probeHttpLogs = output.split(/\r?\n/)
+      .filter(line => line.includes('[HTTP]') && line.includes('GET /api/status'));
+    assert.equal(probeHttpLogs.length, 3, 'Only non-silent/unauthenticated /api/status requests should be logged');
 
     assert.equal(address.address, scenario.host, 'Actual socket must use the selected host');
     assert.equal(address.port, port, 'Actual socket must use the allocated port');

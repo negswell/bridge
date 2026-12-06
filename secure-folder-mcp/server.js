@@ -2829,8 +2829,22 @@ function startHttpServer(port) {
   }
 
   const server = http.createServer(async (req, res) => {
-    const logLine = `[HTTP] ${new Date().toISOString()} ${req.method} ${req.url} (Accept: ${req.headers.accept || '*/*'}) host: ${req.headers.host || ''}\n`;
-    appendRequestLog(logLine);
+    let parsedUrl = null;
+    try {
+      parsedUrl = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
+    } catch (e) {}
+
+    const isSilentHealthProbe = Boolean(
+      parsedUrl &&
+      req.method === 'GET' &&
+      parsedUrl.pathname === '/api/status' &&
+      req.headers['x-bridge-health-probe'] === '1' &&
+      verifyAuth(req, parsedUrl)
+    );
+    if (!isSilentHealthProbe) {
+      const logLine = `[HTTP] ${new Date().toISOString()} ${req.method} ${req.url} (Accept: ${req.headers.accept || '*/*'}) host: ${req.headers.host || ''}\n`;
+      appendRequestLog(logLine);
+    }
 
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -2842,7 +2856,7 @@ function startHttpServer(port) {
       return;
     }
 
-    const url = new URL(req.url, `http://${req.headers.host}`);
+    const url = parsedUrl || new URL(req.url, `http://${req.headers.host}`);
 
     if (authToken && !verifyAuth(req, url)) {
       const authErrLog = `[401-UNAUTHORIZED] ${new Date().toISOString()} ${req.method} ${url.pathname}\n`;

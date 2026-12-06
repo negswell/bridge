@@ -130,6 +130,7 @@ To add Yarn or Corepack too, add `RUN npm install --global yarn corepack` before
 | `bridge [folder]` | Start Bridge for a project folder (opens the folder navigator if omitted). |
 | `bridge . --port <port>` | Bind the local MCP server to a specific port (`1–65535`, default `3000`; alias `-p <port>`, or `BRIDGE_PORT` env var). Fails if that port is already in use. |
 | `bridge . --mode=<mode>` | Start with an approval mode: `turbo`, `review`, `default` or `auto` (see [Approval Modes](#approval-modes)). |
+| `bridge . --tunnel-health-interval <s>` | Set the quick-tunnel health probe interval in seconds (`30` by default, `0` or `--no-tunnel-health-check` to disable; env: `BRIDGE_TUNNEL_HEALTH_INTERVAL_MS`). |
 | `bridge setup` | One-time setup for a fixed URL via a Cloudflare named tunnel. |
 | `bridge rotate-token` | Replace the saved auth token. Connected AI clients must re-paste the new URL. |
 | `bridge --help` | Show CLI usage and available options (`-h`). |
@@ -275,6 +276,7 @@ When Bridge asks, the request appears in the dashboard with the full command. Pr
 | :--- | :--- |
 | `[C]` | Re-copies the authenticated MCP URL to your clipboard. |
 | `[T]` | Copies the Bearer authentication token to your clipboard. |
+| `[R]` | Regenerates a new ephemeral tunnel URL (prompts `Y`/`N` while online) or reconnects a named tunnel without stopping the MCP server or running jobs. |
 | `[D]` | Opens the In-Terminal Directory Navigator to switch project folders without restarting. |
 | `[L]` | Toggles real-time streaming traffic and tool execution logs. |
 | `[M]` | Opens the approval mode picker (`1` Turbo, `2` Review, `3` Default, `4` Auto). |
@@ -300,6 +302,7 @@ Approval prompts (`[Y]`/`[N]`) always appear on top of every Overview view; whil
 * **Gemini keeps showing "Connecting to Bridge":** Check `~/.bridge/logs/server_requests.log`. If no new lines appear, the request never left Gemini, so resend your prompt. A `[CLIENT-ABORT]` or `[SSE-CLOSE]` line shows the connection dropped and why.
 * **Gemini keeps asking for permission:** See the Gemini tip under [Connecting to Any AI Client](#connecting-to-any-ai-client).
 * **Port 3000 is busy:** Quick tunnels pick a free port from 3001–3020 automatically when no port is forced, or you can specify an explicit port up front with `bridge . --port <port>` (fails immediately if that port is taken). Named tunnels must match the local port configured in Cloudflare Zero Trust (`3000` by default), so only one Bridge can use a named tunnel at a time. Bridge only stops a Bridge server on the target port if the Bridge that started it has exited; it never stops another running Bridge or any other app.
+* **Ephemeral link becomes unreachable:** Bridge checks `<tunnel-url>/api/status` periodically (every 30s by default) and auto-reprovisions a new tunnel on unexpected `cloudflared` exits or consecutive probe failures, auto-copying the new URL and showing a dashboard notice. Press `[R]` anytime to request a fresh link manually without restarting Bridge or losing active jobs.
 * **Selecting text in the dashboard:** Bridge listens for mouse clicks (for the `≡` button), so hold `Shift` while dragging to select text. `[C]` copies the MCP URL directly.
 * **Update banner:** Bridge checks npm on startup and shows an update only when a newer version exists. Upgrade with `npm install -g @markmayandi/bridge@latest`.
 

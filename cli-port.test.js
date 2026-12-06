@@ -24,6 +24,7 @@ function cleanCliEnv(extra = {}) {
   const env = { ...process.env };
   delete env.BRIDGE_PORT;
   delete env.BRIDGE_HOST;
+  delete env.BRIDGE_TUNNEL_HEALTH_INTERVAL_MS;
   return { ...env, ...extra };
 }
 
@@ -93,6 +94,17 @@ test('parseCliArgs handles --port, -p, BRIDGE_PORT, and positional arguments', (
   assert.throws(() => parseCliArgs([], { BRIDGE_PORT: '99999' }), /Invalid port for BRIDGE_PORT/);
 });
 
+test('parseCliArgs handles --tunnel-health-interval, --no-tunnel-health-check, and BRIDGE_TUNNEL_HEALTH_INTERVAL_MS', () => {
+  assert.equal(parseCliArgs([], {}).tunnelHealthIntervalMs, 30000);
+  assert.equal(parseCliArgs(['--no-tunnel-health-check'], {}).tunnelHealthIntervalMs, 0);
+  assert.equal(parseCliArgs(['--tunnel-health-interval', '45', '.'], {}).tunnelHealthIntervalMs, 45000);
+  assert.equal(parseCliArgs(['--tunnel-health-interval', '45', '.'], {}).projectArg, '.');
+  assert.equal(parseCliArgs([], { BRIDGE_TUNNEL_HEALTH_INTERVAL_MS: '12000' }).tunnelHealthIntervalMs, 12000);
+  assert.throws(() => parseCliArgs(['--tunnel-health-interval'], {}), /Missing value for --tunnel-health-interval/);
+  assert.throws(() => parseCliArgs(['--tunnel-health-interval', '2147484'], {}), /must not exceed/);
+  assert.throws(() => parseCliArgs([], { BRIDGE_TUNNEL_HEALTH_INTERVAL_MS: '2147483648' }), /must not exceed/);
+});
+
 test('resolveBridgeHosts and formatHostPort handle IPv4, IPv6, wildcard, and blank BRIDGE_HOST', () => {
   assert.deepEqual(resolveBridgeHosts({}), {
     configured: '',
@@ -134,7 +146,10 @@ test('formatCliHelp documents --port, -p, BRIDGE_PORT, and --help', () => {
   const help = formatCliHelp('1.2.1');
   assert.match(help, /Bridge v1\.2\.1/);
   assert.match(help, /-p, --port <port>/);
+  assert.match(help, /--tunnel-health-interval/);
+  assert.match(help, /--no-tunnel-health-check/);
   assert.match(help, /BRIDGE_PORT/);
+  assert.match(help, /BRIDGE_TUNNEL_HEALTH_INTERVAL_MS/);
   assert.match(help, /-h, --help/);
 });
 
