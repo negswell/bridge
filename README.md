@@ -129,11 +129,10 @@ To add Yarn or Corepack too, add `RUN npm install --global yarn corepack` before
 | :--- | :--- |
 | `bridge [folder]` | Start Bridge for a project folder (opens the folder navigator if omitted). |
 | `bridge . --port <port>` | Bind the local MCP server to a specific port (`1–65535`, default `3000`; alias `-p <port>`, or `BRIDGE_PORT` env var). Fails if that port is already in use. |
-| `bridge . --quick` | Use an ephemeral quick tunnel for this run instead of a saved named tunnel (auto-picks `3001–3020` if port `3000` is busy; alias `--no-named-tunnel`). |
+| `bridge . --quick` | Use an ephemeral quick tunnel for this run instead of a saved named tunnel (auto-picks `3001–3020` if port `3000` is busy). |
 | `bridge . --mode=<mode>` | Start with an approval mode: `turbo`, `review`, `default` or `auto` (also `--mode <mode>`; see [Approval Modes](#approval-modes)). |
 | `bridge . --tunnel-health-interval <s>` | Set the quick-tunnel health probe interval in seconds (`30` by default, `0` or `--no-tunnel-health-check` to disable; env: `BRIDGE_TUNNEL_HEALTH_INTERVAL_MS`). |
 | `bridge . --tunnel-protocol <proto>` | Cloudflared transport protocol: `auto`, `quic`, or `http2` (env: `BRIDGE_TUNNEL_PROTOCOL`). |
-| `bridge . --disable-shell` | Disable remote shell execution tools on the managed MCP server (`--all-tools` exposes all tool aliases; `--context-budget <n>` sets compaction budget). |
 | `bridge setup` | One-time setup for a fixed URL via a Cloudflare named tunnel. |
 | `bridge rotate-token` | Replace the saved auth token. Connected AI clients must re-paste the new URL. |
 | `bridge --help` | Show CLI usage and available options (`-h`). |

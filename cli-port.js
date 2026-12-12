@@ -4,7 +4,6 @@ const DEFAULT_PORT = 3000;
 const FALLBACK_PORT_COUNT = 20;
 const MAX_PORT = 65535;
 const VALID_MODES = new Set(['turbo', 'review', 'default', 'auto']);
-const SERVER_FLAG_NAMES = new Set(['--disable-shell', '--all-tools', '--read-only', '--allow-env']);
 
 function createCliError(code, message) {
   const err = new Error(message);
@@ -27,18 +26,6 @@ function parsePortValue(raw, sourceLabel = '--port') {
   return port;
 }
 
-function parseNonNegativeBudget(raw, sourceLabel = '--context-budget') {
-  const text = String(raw ?? '').trim();
-  if (!/^\d+$/.test(text)) {
-    throw createCliError('INVALID_OPTION', `Invalid value for ${sourceLabel}: "${raw ?? ''}". Expected a non-negative integer.`);
-  }
-  const value = Number(text);
-  if (!Number.isSafeInteger(value) || value < 0) {
-    throw createCliError('INVALID_OPTION', `Invalid value for ${sourceLabel}: "${raw ?? ''}". Expected a non-negative integer.`);
-  }
-  return value;
-}
-
 /**
  * Parse Bridge CLI arguments and environment variables without side effects.
  */
@@ -52,7 +39,6 @@ function parseCliArgs(argv = [], env = process.env) {
   let showHelp = false;
   let endOfFlags = false;
   const positionalArgs = [];
-  const serverArgs = [];
 
   for (let i = 0; i < argv.length; i++) {
     const arg = String(argv[i]);
@@ -73,7 +59,7 @@ function parseCliArgs(argv = [], env = process.env) {
       isLaunchFromBat = true;
     } else if (arg === '--no-animation' || arg === '--fast') {
       skipAnimation = true;
-    } else if (arg === '--quick' || arg === '--no-named-tunnel') {
+    } else if (arg === '--quick') {
       quickTunnel = true;
     } else if (arg === '--port' || arg === '-p') {
       if (i + 1 >= argv.length) {
@@ -88,7 +74,7 @@ function parseCliArgs(argv = [], env = process.env) {
       if (!cliPortRaw) {
         throw createCliError('INVALID_PORT', `Missing value for ${cliPortSource}. Expected an integer between 1 and 65535.`);
       }
-    } else if (/^-p.+/.test(arg)) {
+    } else if (/^-p\d+$/.test(arg)) {
       cliPortSource = '-p';
       cliPortRaw = arg.slice(2);
     } else if (arg === '--mode') {
@@ -111,21 +97,6 @@ function parseCliArgs(argv = [], env = process.env) {
       arg.startsWith('--tunnel-protocol=')
     ) {
       // Validated by parseTunnelCliOptions in tunnel-manager.js.
-    } else if (SERVER_FLAG_NAMES.has(arg)) {
-      serverArgs.push(arg);
-    } else if (arg === '--context-budget') {
-      if (i + 1 >= argv.length) {
-        throw createCliError('INVALID_OPTION', 'Missing value for --context-budget. Expected a non-negative integer.');
-      }
-      const budget = parseNonNegativeBudget(argv[++i], '--context-budget');
-      serverArgs.push('--context-budget', String(budget));
-    } else if (arg.startsWith('--context-budget=')) {
-      const rawBudget = arg.slice('--context-budget='.length);
-      if (!rawBudget) {
-        throw createCliError('INVALID_OPTION', 'Missing value for --context-budget. Expected a non-negative integer.');
-      }
-      const budget = parseNonNegativeBudget(rawBudget, '--context-budget');
-      serverArgs.push('--context-budget', String(budget));
     } else if (arg.startsWith('-')) {
       throw createCliError('INVALID_OPTION', `Unknown option: ${arg}. Run "bridge --help" for usage.`);
     } else {
@@ -167,7 +138,6 @@ function parseCliArgs(argv = [], env = process.env) {
     quickTunnel,
     showHelp,
     positionalArgs,
-    serverArgs,
     subcommand,
     projectArg
   };
@@ -194,9 +164,6 @@ function formatCliHelp(version = '') {
     '      --tunnel-health-interval <s>  Quick-tunnel probe interval in seconds (default: 30; 0 disables)',
     '      --no-tunnel-health-check      Disable periodic quick-tunnel health probing',
     '      --tunnel-protocol <proto>     Cloudflared protocol: auto, quic, http2',
-    '      --disable-shell               Disable remote shell execution tools',
-    '      --all-tools                   Advertise all MCP tool aliases',
-    '      --context-budget <tokens>     Token budget before compaction notices (default: 100000; 0 disables)',
     '  -h, --help                        Show this help message and exit',
     '',
     'Environment:',

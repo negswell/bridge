@@ -1311,7 +1311,7 @@ function pushLog(line) {
 function startServerProcess() {
   serverStatus = serverRestarts > 0 ? 'restarting' : 'starting';
   serverStartedAt = Date.now();
-  const child = spawn(process.execPath, [serverScript, activeProjectDir, '--http', String(bridgePort), '--token', bridgeAuthToken, '--approval-mode', approvalMode, ...cliOptions.serverArgs], {
+  const child = spawn(process.execPath, [serverScript, activeProjectDir, '--http', String(bridgePort), '--token', bridgeAuthToken, '--approval-mode', approvalMode], {
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'], // ipc channel carries delete/approval prompts
     windowsHide: true
   });

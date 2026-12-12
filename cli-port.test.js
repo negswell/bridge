@@ -103,17 +103,6 @@ test('parseCliArgs handles --port, -p, BRIDGE_PORT, and positional arguments', (
   assert.equal(spaceMode.mode, 'review');
   assert.equal(spaceMode.quickTunnel, true);
   assert.equal(spaceMode.projectArg, '.');
-  assert.equal(parseCliArgs(['--no-named-tunnel'], {}).quickTunnel, true);
-
-  const forwarded = parseCliArgs([
-    '--disable-shell', '--all-tools', '--read-only', '--allow-env',
-    '--context-budget', '50000', '--context-budget=0', '.'
-  ], {});
-  assert.deepEqual(forwarded.serverArgs, [
-    '--disable-shell', '--all-tools', '--read-only', '--allow-env',
-    '--context-budget', '50000', '--context-budget', '0'
-  ]);
-  assert.equal(forwarded.projectArg, '.');
 
   assert.equal(parseCliArgs(['--', '-my-folder'], {}).projectArg, '-my-folder');
 
@@ -121,12 +110,12 @@ test('parseCliArgs handles --port, -p, BRIDGE_PORT, and positional arguments', (
   assert.throws(() => parseCliArgs(['-p='], {}), /Missing value for -p/);
   assert.throws(() => parseCliArgs(['--port', '--fast'], {}), /Invalid port for --port/);
   assert.throws(() => parseCliArgs([], { BRIDGE_PORT: '99999' }), /Invalid port for BRIDGE_PORT/);
-  assert.throws(() => parseCliArgs(['--helpw'], {}), /Unknown option: --helpw/);
+  assert.throws(() => parseCliArgs(['--unknown-flag'], {}), /Unknown option: --unknown-flag/);
   assert.throws(() => parseCliArgs(['-x'], {}), /Unknown option: -x/);
+  assert.throws(() => parseCliArgs(['-prot'], {}), /Unknown option: -prot/);
+  assert.throws(() => parseCliArgs(['--no-named-tunnel'], {}), /Unknown option: --no-named-tunnel/);
   assert.throws(() => parseCliArgs(['--mode'], {}), /Missing value for --mode/);
   assert.throws(() => parseCliArgs(['--mode=bogus'], {}), /Invalid value for --mode/);
-  assert.throws(() => parseCliArgs(['--context-budget'], {}), /Missing value for --context-budget/);
-  assert.throws(() => parseCliArgs(['--context-budget=abc'], {}), /Invalid value for --context-budget/);
 });
 
 test('resolveBridgeHosts and formatHostPort handle IPv4, IPv6, wildcard, and blank BRIDGE_HOST', () => {
@@ -321,12 +310,12 @@ test('bridge.js CLI handles --help and invalid --port cleanly without entering T
   assert.equal(outOfRange.status, 1);
   assert.match(outOfRange.stderr, /1 and 65535/);
 
-  const unknownFlag = spawnSync(process.execPath, [BRIDGE_PATH, '--helpw'], {
+  const unknownFlag = spawnSync(process.execPath, [BRIDGE_PATH, '--unknown-flag'], {
     encoding: 'utf8',
     env: cleanCliEnv()
   });
   assert.equal(unknownFlag.status, 1);
-  assert.match(unknownFlag.stderr, /INVALID OPTION.*Unknown option: --helpw/);
+  assert.match(unknownFlag.stderr, /INVALID OPTION.*Unknown option: --unknown-flag/);
   assert.doesNotMatch(unknownFlag.stdout, /\x1b\[\?1049h/);
 });
 
