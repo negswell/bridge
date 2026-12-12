@@ -21,7 +21,16 @@ const MAX_HEALTH_INTERVAL_SEC = Math.floor(MAX_TIMER_DELAY_MS / 1000);
 
 const TRYCLOUDFLARE_URL_RE = /https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com(?=[^a-zA-Z0-9.-]|$)/;
 const NAMED_TUNNEL_CONNECTED_RE = /Registered tunnel connection/i;
+const VALID_TUNNEL_PROTOCOLS = new Set(['auto', 'quic', 'http2']);
 const failedSpawnChildren = new WeakSet();
+
+function parseTunnelProtocol(raw, sourceLabel) {
+  const value = String(raw ?? '').trim().toLowerCase();
+  if (!VALID_TUNNEL_PROTOCOLS.has(value)) {
+    throw new Error(`Invalid value for ${sourceLabel}: "${raw ?? ''}". Expected one of: auto, quic, http2.`);
+  }
+  return value;
+}
 
 function computeTunnelBackoffMs(attempt, baseMs = DEFAULT_BACKOFF_BASE_MS, maxMs = DEFAULT_BACKOFF_MAX_MS) {
   const n = Math.max(1, Number(attempt) || 1);
@@ -42,6 +51,7 @@ function parseNonNegativeInt(raw, sourceLabel) {
 
 function parseTunnelCliOptions(argv = [], env = process.env) {
   let cliHealthIntervalRaw = null;
+  let cliProtocolRaw = null;
   let disableHealthCheck = false;
   let endOfFlags = false;
   const positionalArgs = [];
@@ -70,6 +80,16 @@ function parseTunnelCliOptions(argv = [], env = process.env) {
         throw new Error('Missing value for --tunnel-health-interval. Expected seconds (0 to disable).');
       }
       disableHealthCheck = false;
+    } else if (arg === '--tunnel-protocol') {
+      if (i + 1 >= argv.length) {
+        throw new Error('Missing value for --tunnel-protocol. Expected one of: auto, quic, http2.');
+      }
+      cliProtocolRaw = argv[++i];
+    } else if (arg.startsWith('--tunnel-protocol=')) {
+      cliProtocolRaw = arg.slice('--tunnel-protocol='.length);
+      if (!cliProtocolRaw) {
+        throw new Error('Missing value for --tunnel-protocol. Expected one of: auto, quic, http2.');
+      }
     } else if (!arg.startsWith('-')) {
       positionalArgs.push(arg);
     }
@@ -92,8 +112,16 @@ function parseTunnelCliOptions(argv = [], env = process.env) {
     tunnelHealthIntervalMs = ms;
   }
 
+  let tunnelProtocol = '';
+  if (cliProtocolRaw !== null) {
+    tunnelProtocol = parseTunnelProtocol(cliProtocolRaw, '--tunnel-protocol');
+  } else if (env && env.BRIDGE_TUNNEL_PROTOCOL !== undefined && String(env.BRIDGE_TUNNEL_PROTOCOL).trim() !== '') {
+    tunnelProtocol = parseTunnelProtocol(env.BRIDGE_TUNNEL_PROTOCOL, 'BRIDGE_TUNNEL_PROTOCOL');
+  }
+
   return {
     tunnelHealthIntervalMs,
+    tunnelProtocol,
     positionalArgs
   };
 }
@@ -123,6 +151,7 @@ function buildTunnelSpawnSpec({
   cloudflaredBin,
   useNamedTunnel = false,
   tunnelToken = '',
+  tunnelProtocol = '',
   connectHost = '127.0.0.1',
   bridgePort = 3000,
   formatHostPort = (host, port) => `${host}:${port}`,
@@ -133,18 +162,20 @@ function buildTunnelSpawnSpec({
   delete tunnelEnv.TUNNEL_TOKEN;
   delete tunnelEnv.TUNNEL_TOKEN_FILE;
 
+  const protocolArgs = tunnelProtocol ? ['--protocol', tunnelProtocol] : [];
+
   if (useNamedTunnel) {
     tunnelEnv.TUNNEL_TOKEN = tunnelToken;
     return {
       bin: cloudflaredBin,
-      args: ['tunnel', '--no-autoupdate', 'run'],
+      args: ['tunnel', '--no-autoupdate', ...protocolArgs, 'run'],
       env: tunnelEnv
     };
   }
 
   return {
     bin: cloudflaredBin,
-    args: ['tunnel', '--no-autoupdate', '--url', `http://${formatHostPort(connectHost, bridgePort)}`],
+    args: ['tunnel', '--no-autoupdate', ...protocolArgs, '--url', `http://${formatHostPort(connectHost, bridgePort)}`],
     env: tunnelEnv
   };
 }
@@ -254,6 +285,7 @@ function createTunnelManager(options = {}) {
     getCloudflaredBin,
     useNamedTunnel = false,
     tunnelToken = '',
+    tunnelProtocol = '',
     fixedPublicUrl = '',
     getConnectHost = () => '127.0.0.1',
     getTunnelTargetHost = getConnectHost,
@@ -565,6 +597,7 @@ function createTunnelManager(options = {}) {
       cloudflaredBin: bin,
       useNamedTunnel,
       tunnelToken,
+      tunnelProtocol,
       connectHost: getTunnelTargetHost(),
       bridgePort: getPort(),
       formatHostPort,
@@ -859,7 +892,9 @@ module.exports = {
   MAX_HEALTH_INTERVAL_SEC,
   TRYCLOUDFLARE_URL_RE,
   NAMED_TUNNEL_CONNECTED_RE,
+  VALID_TUNNEL_PROTOCOLS,
   computeTunnelBackoffMs,
+  parseTunnelProtocol,
   parseTunnelCliOptions,
   buildTunnelSpawnSpec,
   probeJsonStatus,

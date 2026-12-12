@@ -28,7 +28,8 @@
     "test:attach": "node --test secure-folder-mcp/test_attach_input.js",
     "test:policy": "node --test secure-folder-mcp/test_command_policy.js",
     "test:cloudflared": "node --test cloudflared.test.js",
-    "test:tunnel": "node --test tunnel-manager.test.js"
+    "test:tunnel": "node --test tunnel-manager.test.js",
+    "test:perf": "node --test secure-folder-mcp/test_performance.js"
   },
   "keywords": [
     "mcp",

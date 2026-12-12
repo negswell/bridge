@@ -19,6 +19,7 @@ const fs = require('fs');
 const path = require('path');
 const readline = require('readline');
 const http = require('http');
+const zlib = require('zlib');
 const crypto = require('crypto');
 const os = require('os');
 // Report the installed Bridge release (root package.json), not a hardcoded string.
@@ -47,6 +48,7 @@ let httpPort = null;
 let authToken = process.env.BRIDGE_TOKEN || process.env.BRIDGE_AUTH_TOKEN || null;
 let noAuth = false;
 let disableShell = false;
+let includeAllTools = process.env.BRIDGE_ALL_TOOLS === '1' || process.env.BRIDGE_ALL_TOOLS === 'true';
 let approvalModeFromCli = null;
 let currentPlan = []; // dsh-plan-mode
 const fileBackups = new Map(); // dsh-atomic-write: path -> [previous_contents]
@@ -80,6 +82,8 @@ for (let i = 0; i < args.length; i++) {
     contextBudgetFromCli = parseInt(arg.split('=')[1], 10);
   } else if (arg === '--disable-shell') {
     disableShell = true;
+  } else if (arg === '--all-tools') {
+    includeAllTools = true;
   } else if (!arg.startsWith('-') && !rootDir) {
     rootDir = arg;
   }
@@ -739,18 +743,47 @@ function errorSummaryForLog(text) {
   return line.length > 300 ? line.slice(0, 300) + '…' : line;
 }
 
+const MAX_LOG_BUFFER_CHARS = 512 * 1024;
+let logBuffer = '';
+let logFlushInFlight = false;
+
+function flushRequestLogQueue() {
+  if (logFlushInFlight || !logBuffer) return;
+  const chunk = logBuffer;
+  logBuffer = '';
+  logFlushInFlight = true;
+
+  const doWrite = () => {
+    fs.appendFile(REQUEST_LOG, chunk, () => {
+      logFlushInFlight = false;
+      if (logBuffer) flushRequestLogQueue();
+    });
+  };
+
+  if (logWritesSinceCheck >= 200) {
+    logWritesSinceCheck = 0;
+    fs.stat(REQUEST_LOG, (statErr, st) => {
+      if (!statErr && st && st.size > MAX_LOG_BYTES) {
+        fs.rename(REQUEST_LOG, REQUEST_LOG + '.1', () => doWrite());
+      } else {
+        doWrite();
+      }
+    });
+  } else {
+    doWrite();
+  }
+}
+
 function appendRequestLog(line) {
   const safe = line.replace(/([?&](token|apiKey|auth)=)[^&\s]+/gi, '$1[REDACTED]');
-  try {
-    // Rotate: keep one previous file so the log never fills the disk.
-    if (++logWritesSinceCheck >= 200) {
-      logWritesSinceCheck = 0;
-      if (fs.existsSync(REQUEST_LOG) && fs.statSync(REQUEST_LOG).size > MAX_LOG_BYTES) {
-        fs.renameSync(REQUEST_LOG, REQUEST_LOG + '.1');
-      }
-    }
-    fs.appendFileSync(REQUEST_LOG, safe);
-  } catch (e) {}
+  if (logBuffer.length + safe.length > MAX_LOG_BUFFER_CHARS) {
+    const keep = Math.max(0, MAX_LOG_BUFFER_CHARS - safe.length);
+    logBuffer = (keep > 0 ? logBuffer.slice(-keep) : '') + safe.slice(-MAX_LOG_BUFFER_CHARS);
+  } else {
+    logBuffer += safe;
+  }
+  logWritesSinceCheck++;
+  flushRequestLogQueue();
   process.stderr.write(safe);
 }
 
@@ -1067,6 +1100,10 @@ const tools = [
         timeout_seconds: {
           type: 'number',
           description: 'Timeout in seconds.'
+        },
+        max_output_chars: {
+          type: 'number',
+          description: 'Optional maximum output characters returned (default: 32000, max: 200000).'
         }
       },
       required: ['command']
@@ -1086,6 +1123,10 @@ const tools = [
           type: 'number',
           description: 'Maximum runtime in seconds (default: 30, max: 60).',
           default: 30
+        },
+        max_output_chars: {
+          type: 'number',
+          description: 'Optional maximum output characters returned (default: 32000, max: 200000). Head and tail are preserved when truncated.'
         }
       },
       required: ['command']
@@ -1668,6 +1709,24 @@ for (const tool of tools) {
   tool.annotations = a;
 }
 
+// Legacy/duplicate tool aliases remain fully callable in handleToolCall for backwards
+// compatibility, but are omitted from tools/list by default to cut MCP schema overhead
+// and speed up LLM tool selection. Pass --all-tools or BRIDGE_ALL_TOOLS=1 to advertise all.
+const LEGACY_ALIAS_TOOLS = new Set([
+  'bash',
+  'jobs',
+  'edit',
+  'read',
+  'write',
+  'str_replace_editor',
+  'plan_mode',
+  ...(process.platform === 'win32' ? [] : ['pwsh'])
+]);
+
+const advertisedTools = includeAllTools
+  ? tools
+  : tools.filter(t => !LEGACY_ALIAS_TOOLS.has(t.name));
+
 const prompts = [
   {
     name: 'bridge_instructions',
@@ -1725,6 +1784,20 @@ RULES:
 // 4. Tool Execution Handlers
 // ==========================================
 
+const DEFAULT_MAX_CMD_OUTPUT_CHARS = 32000;
+const HARD_MAX_CMD_OUTPUT_CHARS = 200000;
+let rgUnavailable = false;
+
+function truncateCommandOutput(text, maxChars = DEFAULT_MAX_CMD_OUTPUT_CHARS) {
+  const limit = Math.max(0, Number(maxChars) || 0);
+  if (!text || text.length <= limit + 200) return text;
+  const headLen = Math.floor(limit * 0.35);
+  const tailLen = Math.max(0, limit - headLen);
+  const omitted = text.slice(headLen, text.length - tailLen);
+  const omittedLines = omitted.split(/\r?\n/).length;
+  return `${text.slice(0, headLen)}\n\n... [Bridge truncated ${omitted.length} chars (~${omittedLines} lines) to keep tunnel and context fast; pass max_output_chars up to ${HARD_MAX_CMD_OUTPUT_CHARS} to see more] ...\n\n${text.slice(text.length - tailLen)}`;
+}
+
 async function handleToolCall(name, args) {
   args = args || {};
   const ctx = { approved: false }; // one approval covers the whole tool call
@@ -1742,6 +1815,10 @@ async function handleToolCall(name, args) {
       await enforceCommandPolicy(cmd, ctx, false);
 
       const timeoutMs = Math.min(Math.max(5, (args.timeout_seconds || 60)) * 1000, 180000);
+      const requestedMaxChars = Number(args.max_output_chars);
+      const maxOutputChars = Number.isFinite(requestedMaxChars) && requestedMaxChars > 0
+        ? Math.min(Math.max(1000, Math.floor(requestedMaxChars)), HARD_MAX_CMD_OUTPUT_CHARS)
+        : DEFAULT_MAX_CMD_OUTPUT_CHARS;
       const maxBuffer = 1024 * 1024 * 4;
       const cmdId = `cmd-${nextCmdId++}`;
       const shellOpt = name === 'pwsh'
@@ -1802,7 +1879,8 @@ async function handleToolCall(name, args) {
           const combinedErr = extraErr ? (stderr ? `${stderr}\n${extraErr}` : extraErr) : stderr;
           if (combinedErr && combinedErr.trim()) output += `STDERR:\n${combinedErr.trim()}\n`;
           if (!output) output = '(Command exited with no output)';
-          resolve(`[Bridge Execution]\nCommand: ${cmd}\nExit Code: ${exitCode}\nDirectory: ${rootDir}\n\n${output.trim()}`);
+          const trimmed = truncateCommandOutput(output.trim(), maxOutputChars);
+          resolve(`[Bridge Execution]\nCommand: ${cmd}\nExit Code: ${exitCode}\nDirectory: ${rootDir}\n\n${trimmed}`);
         };
 
         const timer = setTimeout(() => {
@@ -2571,20 +2649,196 @@ async function handleToolCall(name, args) {
     case 'search_files': {
       const targetRel = args.path || '.';
       const query = args.query;
-      const extFilter = args.file_extension ? args.file_extension.toLowerCase() : null;
+      const rawExtFilter = args.file_extension ? String(args.file_extension).trim().toLowerCase() : null;
+      let extFilter = null;
+      if (rawExtFilter) {
+        const cleanExt = rawExtFilter.startsWith('.') ? rawExtFilter : `.${rawExtFilter}`;
+        if (!/^\.[a-z0-9_+-]+$/i.test(cleanExt)) {
+          throw new Error(`Invalid file_extension "${args.file_extension}". Expected a simple extension like ".ts" or "js".`);
+        }
+        extFilter = cleanExt;
+      }
       const resolved = validateAndResolve(targetRel);
 
-      const matches = [];
       const MAX_MATCHES = 40;
-
-      if (!query || typeof query !== 'string') throw new Error('query parameter is required.');
-      let filesScanned = 0;
       const MAX_FILES_SCANNED = 5000;
+      if (!query || typeof query !== 'string') throw new Error('query parameter is required.');
 
-      function searchDir(currentDir, depth) {
-        if (matches.length >= MAX_MATCHES || depth > 25) return;
+      let regex = null;
+      try {
+        regex = new RegExp(query);
+      } catch (e) {
+        regex = null; // Fall back to literal substring match if query is not a valid regex.
+      }
+      const lineMatches = (line) => (regex ? regex.test(line) : line.includes(query));
+
+      const stat = await fs.promises.stat(resolved);
+      if (stat.isFile()) {
+        if (isSensitiveName(path.basename(resolved))) {
+          throw new Error('Access denied: sensitive file.');
+        }
+        if (extFilter && !path.basename(resolved).toLowerCase().endsWith(extFilter)) {
+          return `No matches found for "${query}".`;
+        }
+        if (stat.size > MAX_SEARCH_FILE_BYTES || isBinaryFile(resolved)) {
+          return `No matches found for "${query}".`;
+        }
+        const fileContent = await fs.promises.readFile(resolved, 'utf-8');
+        const lines = fileContent.split(/\r?\n/);
+        const rel = path.relative(rootDir, resolved).replace(/\\/g, '/');
+        const matches = [];
+        for (let i = 0; i < lines.length && matches.length < MAX_MATCHES; i++) {
+          if (lineMatches(lines[i])) {
+            matches.push(`${rel}:${i + 1}: ${lines[i].trim().slice(0, 300)}`);
+          }
+        }
+        if (matches.length === 0) return `No matches found for "${query}".`;
+        return `Search results for "${query}":\n\n${matches.join('\n')}`;
+      }
+
+      if (!stat.isDirectory()) throw new Error(`"${targetRel}" is not a file or directory.`);
+
+      let realResolved = resolved;
+      try { realResolved = await fs.promises.realpath(resolved); } catch (e) {}
+
+      // Fast path: use ripgrep (rg) asynchronously when available (10-50x faster, non-blocking, respects .gitignore).
+      const searchWithRipgrep = (fixedStrings = false) => new Promise((resolveRg) => {
+        if (process.env.BRIDGE_DISABLE_RG === '1' || rgUnavailable) {
+          resolveRg({ fallback: true });
+          return;
+        }
+        const relTarget = path.relative(rootDir, realResolved) || '.';
+        const rgArgs = [
+          '--no-heading',
+          '--line-number',
+          '--with-filename',
+          '--null',
+          '--color=never',
+          '--no-follow',
+          '--max-count=10',
+          `--max-filesize=${MAX_SEARCH_FILE_BYTES}`
+        ];
+        if (extFilter) {
+          rgArgs.push(`--iglob=*${extFilter}`);
+        }
+        for (const dir of IGNORED_DIRS) {
+          rgArgs.push(`--glob=!${dir}`);
+        }
+        // Place sensitive-file exclusions last (last-match-wins in ripgrep) and case-insensitive.
+        if (!allowEnvFiles) {
+          rgArgs.push(
+            '--iglob=!.env',
+            '--iglob=!.env.*',
+            '--iglob=!*.pem',
+            '--iglob=!*.key',
+            '--iglob=!id_rsa*',
+            '--iglob=!id_ed25519*',
+            '--iglob=!*credentials.json'
+          );
+        }
+        if (fixedStrings) rgArgs.push('--fixed-strings');
+        rgArgs.push('--', query, relTarget);
+
+        let proc;
+        try {
+          proc = spawn('rg', rgArgs, {
+            cwd: rootDir,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            windowsHide: true
+          });
+        } catch (err) {
+          if (err && err.code === 'ENOENT') rgUnavailable = true;
+          resolveRg({ fallback: true });
+          return;
+        }
+
+        const matches = [];
+        let buf = '';
+        let stderrBuf = '';
+        let settled = false;
+        let killedEarly = false;
+
+        const done = (res) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolveRg(res);
+        };
+
+        const timer = setTimeout(() => {
+          killedEarly = true;
+          try { proc.kill(); } catch (e) {}
+          done({ matches });
+        }, 15000);
+
+        const processLine = (rawLine) => {
+          if (!rawLine || matches.length >= MAX_MATCHES) return;
+          const m = rawLine.match(/^([^\0]+)\0(\d+):(.*)$/);
+          if (!m) return;
+          const rel = m[1].replace(/\\/g, '/').replace(/^\.\//, '');
+          if (isSensitiveName(path.basename(rel))) return;
+          const abs = path.resolve(rootDir, rel);
+          if (!isInsideRoot(abs)) return;
+          if (process.platform === 'win32') {
+            try { if (!isInsideRoot(fs.realpathSync(abs))) return; } catch (e) { return; }
+          }
+          matches.push(`${rel}:${m[2]}: ${m[3].trim().slice(0, 300)}`);
+          if (matches.length >= MAX_MATCHES) {
+            killedEarly = true;
+            try { proc.stdout.destroy(); } catch (e) {}
+            try { proc.kill(); } catch (e) {}
+          }
+        };
+
+        proc.stdout.setEncoding('utf8');
+        proc.stdout.on('data', (chunk) => {
+          if (killedEarly) return;
+          buf += chunk;
+          const lines = buf.split(/\r?\n/);
+          buf = lines.pop() || '';
+          for (const l of lines) processLine(l);
+        });
+
+        proc.stderr.on('data', (chunk) => {
+          if (stderrBuf.length < 4096) stderrBuf += chunk.toString('utf8');
+        });
+
+        proc.on('error', (err) => {
+          if (err && err.code === 'ENOENT') rgUnavailable = true;
+          done({ fallback: true });
+        });
+
+        proc.on('close', (code) => {
+          if (!killedEarly && buf) processLine(buf);
+          if (!killedEarly && code === 2 && !fixedStrings && matches.length === 0 && /regex parse error/i.test(stderrBuf)) {
+            done({ retryFixed: true });
+            return;
+          }
+          if (!killedEarly && code !== 0 && code !== 1 && matches.length === 0) {
+            done({ fallback: true });
+            return;
+          }
+          done({ matches });
+        });
+      });
+
+      let rgRes = await searchWithRipgrep(false);
+      if (rgRes.retryFixed) {
+        rgRes = await searchWithRipgrep(true);
+      }
+      if (!rgRes.fallback) {
+        if (rgRes.matches.length === 0) return `No matches found for "${query}".`;
+        return `Search results for "${query}":\n\n${rgRes.matches.join('\n')}`;
+      }
+
+      // Async JS fallback when ripgrep is not installed.
+      const matches = [];
+      let filesScanned = 0;
+
+      async function searchDir(currentDir, depth) {
+        if (matches.length >= MAX_MATCHES || filesScanned >= MAX_FILES_SCANNED || depth > 25) return;
         let entries;
-        try { entries = fs.readdirSync(currentDir, { withFileTypes: true }); } catch (e) { return; }
+        try { entries = await fs.promises.readdir(currentDir, { withFileTypes: true }); } catch (e) { return; }
 
         for (const entry of entries) {
           if (matches.length >= MAX_MATCHES || filesScanned >= MAX_FILES_SCANNED) break;
@@ -2596,23 +2850,23 @@ async function handleToolCall(name, args) {
           const fullPath = path.join(currentDir, entry.name);
           if (entry.isDirectory()) {
             // Junctions on Windows report as directories; check the real target stays inside.
-            try { if (!isInsideRoot(fs.realpathSync(fullPath))) continue; } catch (e) { continue; }
-            searchDir(fullPath, depth + 1);
+            try { if (!isInsideRoot(await fs.promises.realpath(fullPath))) continue; } catch (e) { continue; }
+            await searchDir(fullPath, depth + 1);
           } else if (entry.isFile()) {
             if (extFilter && !entry.name.toLowerCase().endsWith(extFilter)) continue;
             if (isSensitiveName(entry.name)) continue; // same secret-file rules as read_file
             try {
-              if (fs.statSync(fullPath).size > MAX_SEARCH_FILE_BYTES) continue;
+              if ((await fs.promises.stat(fullPath)).size > MAX_SEARCH_FILE_BYTES) continue;
             } catch (e) { continue; }
             if (isBinaryFile(fullPath)) continue;
             filesScanned++;
 
             try {
-              const fileContent = fs.readFileSync(fullPath, 'utf-8');
+              const fileContent = await fs.promises.readFile(fullPath, 'utf-8');
               const lines = fileContent.split(/\r?\n/);
               for (let i = 0; i < lines.length; i++) {
                 if (matches.length >= MAX_MATCHES) break;
-                if (lines[i].includes(query)) {
+                if (lineMatches(lines[i])) {
                   const rel = path.relative(rootDir, fullPath).replace(/\\/g, '/');
                   matches.push(`${rel}:${i + 1}: ${lines[i].trim().slice(0, 300)}`);
                 }
@@ -2622,8 +2876,7 @@ async function handleToolCall(name, args) {
         }
       }
 
-      if (!fs.statSync(resolved).isDirectory()) throw new Error(`"${targetRel}" is not a directory.`);
-      searchDir(resolved, 0);
+      await searchDir(resolved, 0);
       if (matches.length === 0) return `No matches found for "${query}".`;
       return `Search results for "${query}":\n\n${matches.join('\n')}`;
     }
@@ -2681,7 +2934,7 @@ async function processJsonRpcMessage(msg) {
   }
 
   if (method === 'tools/list') {
-    return { jsonrpc: '2.0', id, result: { tools } };
+    return { jsonrpc: '2.0', id, result: { tools: advertisedTools } };
   }
 
   if (method === 'tools/call') {
@@ -2804,6 +3057,57 @@ function verifyAuth(req, url) {
   } catch (e) {
     return false;
   }
+}
+
+const GZIP_MIN_BYTES = 1024;
+const SSE_UPGRADE_DELAY_MS = (() => {
+  const raw = process.env.BRIDGE_SSE_DELAY_MS;
+  if (raw !== undefined && String(raw).trim() !== '') {
+    const n = parseInt(raw, 10);
+    if (Number.isFinite(n) && n >= 0) return n;
+  }
+  return 2000;
+})();
+
+function sendJsonResponse(req, res, statusCode, payload, extraHeaders = {}) {
+  if (res.headersSent || res.writableEnded || res.destroyed) return;
+  const body = typeof payload === 'string' ? payload : JSON.stringify(payload);
+  const rawBuf = Buffer.from(body, 'utf8');
+  const acceptEncoding = String((req && req.headers && req.headers['accept-encoding']) || '');
+  const canGzip = rawBuf.length >= GZIP_MIN_BYTES
+    && /\bgzip\b/i.test(acceptEncoding)
+    && !/\bgzip\s*;\s*q\s*=\s*0(?:\.0+)?\b/i.test(acceptEncoding);
+
+  if (canGzip) {
+    zlib.gzip(rawBuf, { level: 6 }, (err, compressed) => {
+      if (res.headersSent || res.writableEnded || res.destroyed) return;
+      if (err || !compressed || compressed.length >= rawBuf.length) {
+        res.writeHead(statusCode, {
+          'Content-Type': 'application/json',
+          'Content-Length': rawBuf.length,
+          ...extraHeaders
+        });
+        res.end(rawBuf);
+        return;
+      }
+      res.writeHead(statusCode, {
+        'Content-Type': 'application/json',
+        'Content-Encoding': 'gzip',
+        'Vary': 'Accept-Encoding',
+        'Content-Length': compressed.length,
+        ...extraHeaders
+      });
+      res.end(compressed);
+    });
+    return;
+  }
+
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json',
+    'Content-Length': rawBuf.length,
+    ...extraHeaders
+  });
+  res.end(rawBuf);
 }
 
 function startHttpServer(port) {
@@ -2935,21 +3239,19 @@ function startHttpServer(port) {
         return;
       }
 
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({
+      sendJsonResponse(req, res, 200, JSON.stringify({
         status: 'online',
         service: 'Bridge Universal MCP Suite',
         protocolVersion: '2024-11-05',
         activeProject: rootDir,
-        toolsCount: tools.length,
-        tools: tools.map(t => t.name)
+        toolsCount: advertisedTools.length,
+        tools: advertisedTools.map(t => t.name)
       }, null, 2));
       return;
     }
 
     if (req.method === 'GET' && url.pathname === '/openapi.json') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({
+      sendJsonResponse(req, res, 200, JSON.stringify({
         openapi: '3.1.0',
         info: {
           title: 'Bridge MCP API',
@@ -2969,7 +3271,7 @@ function startHttpServer(port) {
                     schema: {
                       type: 'object',
                       properties: {
-                        name: { type: 'string', enum: tools.map(t => t.name) },
+                        name: { type: 'string', enum: advertisedTools.map(t => t.name) },
                         arguments: { type: 'object' }
                       },
                       required: ['name', 'arguments']
@@ -3002,15 +3304,14 @@ function startHttpServer(port) {
     }
 
     if (req.method === 'GET' && url.pathname === '/api/status') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({
+      sendJsonResponse(req, res, 200, {
         status: 'online',
         activeProject: rootDir,
-        toolsCount: tools.length,
+        toolsCount: advertisedTools.length,
         activeSseSessions: sseSessions.size,
         isReadOnly: isReadOnly,
         uptime: process.uptime()
-      }));
+      });
       return;
     }
 
@@ -3066,11 +3367,9 @@ function startHttpServer(port) {
         try {
           const payload = JSON.parse(body);
           const result = await handleToolCall(payload.name, payload.arguments);
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ success: true, result }));
+          sendJsonResponse(req, res, 200, { success: true, result });
         } catch (err) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ success: false, error: err.message }));
+          sendJsonResponse(req, res, 400, { success: false, error: err.message });
         }
       });
       return;
@@ -3104,29 +3403,37 @@ function startHttpServer(port) {
         const sessionId = url.searchParams.get('sessionId') || req.headers['mcp-session-id'];
         const isLegacySseSession = Boolean(sessionId && sseSessions.has(sessionId));
 
-        // Streamable HTTP: for tool calls from clients that accept SSE (e.g. Gemini),
-        // answer the POST with an event stream and send keepalive comments while the
-        // tool runs. Cloudflare drops a request after ~100s with no response bytes
-        // (HTTP 524), so a plain JSON reply to a long command would kill the call.
-        const acceptsSse = (req.headers.accept || '').includes('text/event-stream');
-        const streamReply = acceptsSse && !isLegacySseSession && msg && msg.method === 'tools/call' && msg.id !== undefined;
+        // Streamable HTTP: for slow tool calls from clients that accept SSE (e.g. Gemini),
+        // upgrade the POST to an event stream and send keepalive comments so Cloudflare
+        // does not drop long commands at ~100s (HTTP 524). Fast calls (< SSE_UPGRADE_DELAY_MS)
+        // skip SSE entirely and return a gzip-compressed application/json reply with zero
+        // 2KB flush padding.
+        const acceptHeader = String(req.headers.accept || '');
+        const acceptsSse = acceptHeader.includes('text/event-stream');
+        const acceptsJson = !acceptHeader || acceptHeader.includes('application/json') || acceptHeader.includes('*/*');
+        const canUpgradeToSse = acceptsSse && !isLegacySseSession && msg && msg.method === 'tools/call' && msg.id !== undefined;
 
         const startedAt = Date.now();
         const toolName = msg && msg.method === 'tools/call' && msg.params ? msg.params.name : null;
         let clientGone = false;
-        res.on('close', () => {
-          if (!res.writableEnded) {
-            clientGone = true;
-            appendRequestLog(`[CLIENT-ABORT] ${new Date().toISOString()} client disconnected while waiting for ${toolName ? 'tool "' + toolName + '"' : msg.method} (id: ${msg.id}) after ${fmtDuration(Date.now() - startedAt)}\n`);
-          }
-        });
-        if (msg && msg.method === 'initialize') {
-          const info = (msg.params && msg.params.clientInfo) || {};
-          appendRequestLog(`[CLIENT] ${new Date().toISOString()} initialize from ${info.name || 'unknown client'} ${info.version || ''} (protocol ${(msg.params && msg.params.protocolVersion) || '?'}; UA "${clientLabel(req)}")\n`);
-        }
-
+        let upgradedToSse = false;
+        let sseUpgradeTimer = null;
         let streamKeepAlive = null;
-        if (streamReply) {
+
+        const clearSseTimers = () => {
+          if (sseUpgradeTimer) {
+            clearTimeout(sseUpgradeTimer);
+            sseUpgradeTimer = null;
+          }
+          if (streamKeepAlive) {
+            clearInterval(streamKeepAlive);
+            streamKeepAlive = null;
+          }
+        };
+
+        const upgradeToSse = () => {
+          if (upgradedToSse || clientGone || res.writableEnded || res.destroyed) return;
+          upgradedToSse = true;
           if (req.socket) req.socket.setNoDelay(true);
           res.writeHead(200, {
             'Content-Type': 'text/event-stream',
@@ -3137,9 +3444,31 @@ function startHttpServer(port) {
           // Flush Cloudflare's proxy buffer so keepalives reach the client.
           res.write(`: ${' '.repeat(2048)}\n\n`);
           streamKeepAlive = setInterval(() => {
-            try { res.write(': keepalive\n\n'); } catch (e) { clearInterval(streamKeepAlive); }
+            try { res.write(': keepalive\n\n'); } catch (e) { clearSseTimers(); }
           }, 15000);
-          res.on('close', () => clearInterval(streamKeepAlive));
+        };
+
+        res.on('close', () => {
+          clearSseTimers();
+          if (!res.writableEnded) {
+            clientGone = true;
+            appendRequestLog(`[CLIENT-ABORT] ${new Date().toISOString()} client disconnected while waiting for ${toolName ? 'tool "' + toolName + '"' : msg.method} (id: ${msg.id}) after ${fmtDuration(Date.now() - startedAt)}\n`);
+          }
+        });
+        if (msg && msg.method === 'initialize') {
+          const info = (msg.params && msg.params.clientInfo) || {};
+          appendRequestLog(`[CLIENT] ${new Date().toISOString()} initialize from ${info.name || 'unknown client'} ${info.version || ''} (protocol ${(msg.params && msg.params.protocolVersion) || '?'}; UA "${clientLabel(req)}")\n`);
+        }
+
+        if (canUpgradeToSse) {
+          if (SSE_UPGRADE_DELAY_MS === 0 || !acceptsJson) {
+            upgradeToSse();
+          } else {
+            sseUpgradeTimer = setTimeout(() => {
+              sseUpgradeTimer = null;
+              upgradeToSse();
+            }, SSE_UPGRADE_DELAY_MS);
+          }
         }
 
         let response;
@@ -3151,16 +3480,17 @@ function startHttpServer(port) {
             : null;
         }
 
+        clearSseTimers();
+
         const isErr = response && response.result && response.result.isError;
         const isRpcErr = Boolean(response && response.error);
-        const status = response ? (isErr ? 'TOOL-ERROR' : isRpcErr ? 'RPC-ERROR' : 'OK') + (streamReply ? ' (sse)' : '') : '204';
+        const status = response ? (isErr ? 'TOOL-ERROR' : isRpcErr ? 'RPC-ERROR' : 'OK') + (upgradedToSse ? ' (sse)' : '') : '204';
         const errDetail = isErr ? errorSummaryForLog(response.result.content && response.result.content[0] && response.result.content[0].text)
           : isRpcErr ? errorSummaryForLog(response.error.message) : '';
         const rpcLog = `[MCP-RPC] ${new Date().toISOString()} method: ${(msg && msg.method) || 'unknown'}${toolName ? ' "' + toolName + '"' : ''} (id: ${msg && msg.id}) -> response: ${status} in ${fmtDuration(Date.now() - startedAt)}${clientGone ? ' [client already gone]' : ''}${errDetail ? ' :: ' + errDetail : ''}\n`;
         appendRequestLog(rpcLog);
 
-        if (streamReply) {
-          clearInterval(streamKeepAlive);
+        if (upgradedToSse) {
           if (!res.writableEnded && !res.destroyed) {
             res.end(`event: message\ndata: ${JSON.stringify(response)}\n\n`);
           }
@@ -3169,9 +3499,8 @@ function startHttpServer(port) {
 
         if (response) {
           if (isLegacySseSession) sendToSse(sessionId, response);
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(response));
-        } else {
+          sendJsonResponse(req, res, 200, response);
+        } else if (!res.headersSent && !res.writableEnded && !res.destroyed) {
           res.writeHead(204);
           res.end();
         }

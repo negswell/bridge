@@ -67,18 +67,22 @@ test('computeTunnelBackoffMs doubles up to maxMs', () => {
 test('parseTunnelCliOptions parses interval flags, env var, and keeps positional args clean', () => {
   assert.deepEqual(parseTunnelCliOptions([], {}), {
     tunnelHealthIntervalMs: DEFAULT_HEALTH_CHECK_INTERVAL_MS,
+    tunnelProtocol: '',
     positionalArgs: []
   });
   assert.deepEqual(parseTunnelCliOptions(['.', '--tunnel-health-interval', '45', '--fast'], {}), {
     tunnelHealthIntervalMs: 45000,
+    tunnelProtocol: '',
     positionalArgs: ['.']
   });
   assert.deepEqual(parseTunnelCliOptions(['--tunnel-health-interval=0', '/tmp/proj'], {}), {
     tunnelHealthIntervalMs: 0,
+    tunnelProtocol: '',
     positionalArgs: ['/tmp/proj']
   });
   assert.deepEqual(parseTunnelCliOptions(['--no-tunnel-health-check', 'setup'], { BRIDGE_TUNNEL_HEALTH_INTERVAL_MS: '12000' }), {
     tunnelHealthIntervalMs: 0,
+    tunnelProtocol: '',
     positionalArgs: ['setup']
   });
   assert.equal(parseTunnelCliOptions([], { BRIDGE_TUNNEL_HEALTH_INTERVAL_MS: '15000' }).tunnelHealthIntervalMs, 15000);
@@ -149,6 +153,35 @@ test('buildTunnelSpawnSpec strips ambient TUNNEL_TOKEN and sets mode-specific ar
   assert.deepEqual(named.args, ['tunnel', '--no-autoupdate', 'run']);
   assert.equal(named.env.TUNNEL_TOKEN, 'saved-secret');
   assert.equal(named.env.TUNNEL_TOKEN_FILE, undefined);
+
+  const namedQuic = buildTunnelSpawnSpec({
+    cloudflaredBin: '/usr/local/bin/cloudflared',
+    useNamedTunnel: true,
+    tunnelToken: 'saved-secret',
+    tunnelProtocol: 'quic',
+    env: {}
+  });
+  assert.deepEqual(namedQuic.args, ['tunnel', '--no-autoupdate', '--protocol', 'quic', 'run']);
+
+  const quickQuic = buildTunnelSpawnSpec({
+    cloudflaredBin: '/usr/local/bin/cloudflared',
+    useNamedTunnel: false,
+    tunnelProtocol: 'quic',
+    connectHost: '127.0.0.1',
+    bridgePort: 3000,
+    env: {}
+  });
+  assert.deepEqual(quickQuic.args, ['tunnel', '--no-autoupdate', '--protocol', 'quic', '--url', 'http://127.0.0.1:3000']);
+});
+
+test('parseTunnelCliOptions parses --tunnel-protocol and BRIDGE_TUNNEL_PROTOCOL', () => {
+  assert.equal(parseTunnelCliOptions([], {}).tunnelProtocol, '');
+  assert.equal(parseTunnelCliOptions(['--tunnel-protocol', 'quic'], {}).tunnelProtocol, 'quic');
+  assert.equal(parseTunnelCliOptions(['--tunnel-protocol=HTTP2'], {}).tunnelProtocol, 'http2');
+  assert.equal(parseTunnelCliOptions([], { BRIDGE_TUNNEL_PROTOCOL: 'auto' }).tunnelProtocol, 'auto');
+  assert.equal(parseTunnelCliOptions(['--tunnel-protocol', 'quic'], { BRIDGE_TUNNEL_PROTOCOL: 'http2' }).tunnelProtocol, 'quic');
+  assert.throws(() => parseTunnelCliOptions(['--tunnel-protocol', 'udp'], {}), /Expected one of: auto, quic, http2/);
+  assert.throws(() => parseTunnelCliOptions(['--tunnel-protocol'], {}), /Missing value for --tunnel-protocol/);
 });
 
 test('probeJsonStatus handles 200 online, 530, 401, invalid JSON, timeout, and abort', async (t) => {

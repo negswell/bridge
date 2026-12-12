@@ -3367,11 +3367,12 @@ async function startBridge() {
     tunnelToken: bridgeConfig.tunnelToken,
     fixedPublicUrl: bridgeConfig.publicUrl,
     getConnectHost: () => '127.0.0.1',
-    getTunnelTargetHost: () => 'localhost',
+    getTunnelTargetHost: () => '127.0.0.1',
     getPort: () => bridgePort,
     getAuthToken: () => bridgeAuthToken,
     isServerOnline: () => serverStatus === 'online',
     healthCheckIntervalMs: tunnelCliOptions.tunnelHealthIntervalMs,
+    tunnelProtocol: tunnelCliOptions.tunnelProtocol,
     killTree,
     onLog: (line) => {
       pushLog(line);
