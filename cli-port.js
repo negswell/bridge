@@ -1,15 +1,15 @@
 'use strict';
 
-const {
-  DEFAULT_HEALTH_CHECK_INTERVAL_MS,
-  MAX_TIMER_DELAY_MS,
-  MAX_HEALTH_INTERVAL_SEC,
-  parseNonNegativeInt
-} = require('./tunnel-manager');
-
 const DEFAULT_PORT = 3000;
 const FALLBACK_PORT_COUNT = 20;
 const MAX_PORT = 65535;
+const VALID_MODES = new Set(['turbo', 'review', 'default', 'auto']);
+
+function createCliError(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
 
 /**
  * Validate and parse a TCP port string/number in the range 1..65535.
@@ -17,11 +17,11 @@ const MAX_PORT = 65535;
 function parsePortValue(raw, sourceLabel = '--port') {
   const text = String(raw ?? '').trim();
   if (!/^\d+$/.test(text)) {
-    throw new Error(`Invalid port for ${sourceLabel}: "${raw ?? ''}". Expected an integer between 1 and 65535.`);
+    throw createCliError('INVALID_PORT', `Invalid port for ${sourceLabel}: "${raw ?? ''}". Expected an integer between 1 and 65535.`);
   }
   const port = Number(text);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error(`Invalid port for ${sourceLabel}: "${raw ?? ''}". Expected an integer between 1 and 65535.`);
+    throw createCliError('INVALID_PORT', `Invalid port for ${sourceLabel}: "${raw ?? ''}". Expected an integer between 1 and 65535.`);
   }
   return port;
 }
@@ -32,11 +32,10 @@ function parsePortValue(raw, sourceLabel = '--port') {
 function parseCliArgs(argv = [], env = process.env) {
   let cliPortRaw = null;
   let cliPortSource = '--port';
-  let cliHealthIntervalRaw = null;
-  let disableHealthCheck = false;
   let mode = '';
   let skipAnimation = false;
   let isLaunchFromBat = false;
+  let quickTunnel = false;
   let showHelp = false;
   let endOfFlags = false;
   const positionalArgs = [];
@@ -60,9 +59,11 @@ function parseCliArgs(argv = [], env = process.env) {
       isLaunchFromBat = true;
     } else if (arg === '--no-animation' || arg === '--fast') {
       skipAnimation = true;
+    } else if (arg === '--quick') {
+      quickTunnel = true;
     } else if (arg === '--port' || arg === '-p') {
       if (i + 1 >= argv.length) {
-        throw new Error(`Missing value for ${arg}. Expected an integer between 1 and 65535.`);
+        throw createCliError('INVALID_PORT', `Missing value for ${arg}. Expected an integer between 1 and 65535.`);
       }
       cliPortRaw = argv[++i];
       cliPortSource = arg;
@@ -71,41 +72,48 @@ function parseCliArgs(argv = [], env = process.env) {
       cliPortSource = arg.slice(0, eqIdx);
       cliPortRaw = arg.slice(eqIdx + 1);
       if (!cliPortRaw) {
-        throw new Error(`Missing value for ${cliPortSource}. Expected an integer between 1 and 65535.`);
+        throw createCliError('INVALID_PORT', `Missing value for ${cliPortSource}. Expected an integer between 1 and 65535.`);
       }
     } else if (/^-p\d+$/.test(arg)) {
       cliPortSource = '-p';
       cliPortRaw = arg.slice(2);
     } else if (arg === '--mode') {
-      if (i + 1 < argv.length) {
-        mode = String(argv[++i]);
+      if (i + 1 >= argv.length) {
+        throw createCliError('INVALID_OPTION', 'Missing value for --mode. Expected one of: turbo, review, default, auto.');
       }
+      mode = String(argv[++i]);
     } else if (arg.startsWith('--mode=')) {
       mode = arg.slice('--mode='.length);
-    } else if (arg === '--no-tunnel-health-check') {
-      disableHealthCheck = true;
-    } else if (arg === '--tunnel-health-interval') {
-      if (i + 1 >= argv.length) {
-        throw new Error('Missing value for --tunnel-health-interval. Expected seconds (0 to disable).');
+      if (!mode) {
+        throw createCliError('INVALID_OPTION', 'Missing value for --mode. Expected one of: turbo, review, default, auto.');
       }
-      cliHealthIntervalRaw = argv[++i];
-      disableHealthCheck = false;
-    } else if (arg.startsWith('--tunnel-health-interval=')) {
-      cliHealthIntervalRaw = arg.slice('--tunnel-health-interval='.length);
-      if (!cliHealthIntervalRaw) {
-        throw new Error('Missing value for --tunnel-health-interval. Expected seconds (0 to disable).');
+    } else if (arg === '--tunnel-health-interval' || arg === '--tunnel-protocol') {
+      if (i + 1 < argv.length) {
+        i++;
       }
-      disableHealthCheck = false;
+    } else if (
+      arg === '--no-tunnel-health-check' ||
+      arg.startsWith('--tunnel-health-interval=') ||
+      arg.startsWith('--tunnel-protocol=')
+    ) {
+      // Validated by parseTunnelCliOptions in tunnel-manager.js.
     } else if (arg.startsWith('-')) {
-      // Ignore unrecognized flags without consuming positional arguments.
+      throw createCliError('INVALID_OPTION', `Unknown option: ${arg}. Run "bridge --help" for usage.`);
     } else {
       positionalArgs.push(arg);
     }
   }
 
+  let normalizedMode = '';
+  if (mode) {
+    normalizedMode = mode.trim().toLowerCase();
+    if (!VALID_MODES.has(normalizedMode)) {
+      throw createCliError('INVALID_OPTION', `Invalid value for --mode: "${mode}". Expected one of: turbo, review, default, auto.`);
+    }
+  }
+
   let port = DEFAULT_PORT;
   let explicitPort = false;
-  let tunnelHealthIntervalMs = DEFAULT_HEALTH_CHECK_INTERVAL_MS;
   if (!showHelp) {
     if (cliPortRaw !== null) {
       port = parsePortValue(cliPortRaw, cliPortSource);
@@ -113,22 +121,6 @@ function parseCliArgs(argv = [], env = process.env) {
     } else if (env && env.BRIDGE_PORT !== undefined && String(env.BRIDGE_PORT).trim() !== '') {
       port = parsePortValue(env.BRIDGE_PORT, 'BRIDGE_PORT');
       explicitPort = true;
-    }
-
-    if (disableHealthCheck) {
-      tunnelHealthIntervalMs = 0;
-    } else if (cliHealthIntervalRaw !== null) {
-      const seconds = parseNonNegativeInt(cliHealthIntervalRaw, '--tunnel-health-interval');
-      if (seconds > MAX_HEALTH_INTERVAL_SEC) {
-        throw new Error(`Invalid value for --tunnel-health-interval: must not exceed ${MAX_HEALTH_INTERVAL_SEC} seconds.`);
-      }
-      tunnelHealthIntervalMs = seconds * 1000;
-    } else if (env && env.BRIDGE_TUNNEL_HEALTH_INTERVAL_MS !== undefined && String(env.BRIDGE_TUNNEL_HEALTH_INTERVAL_MS).trim() !== '') {
-      const ms = parseNonNegativeInt(env.BRIDGE_TUNNEL_HEALTH_INTERVAL_MS, 'BRIDGE_TUNNEL_HEALTH_INTERVAL_MS');
-      if (ms > MAX_TIMER_DELAY_MS) {
-        throw new Error(`Invalid value for BRIDGE_TUNNEL_HEALTH_INTERVAL_MS: must not exceed ${MAX_TIMER_DELAY_MS} ms.`);
-      }
-      tunnelHealthIntervalMs = ms;
     }
   }
 
@@ -140,10 +132,10 @@ function parseCliArgs(argv = [], env = process.env) {
   return {
     port,
     explicitPort,
-    tunnelHealthIntervalMs,
-    mode,
+    mode: normalizedMode,
     skipAnimation,
     isLaunchFromBat,
+    quickTunnel,
     showHelp,
     positionalArgs,
     subcommand,
@@ -166,17 +158,20 @@ function formatCliHelp(version = '') {
     '',
     'Options:',
     '  -p, --port <port>                 Local MCP HTTP port (1-65535, default: 3000; fails if busy)',
-    '      --mode=<mode>                 Approval mode: turbo, review, default, auto',
-    '      --tunnel-health-interval <s>  Quick tunnel probe interval in seconds (default: 30, 0=off)',
-    '      --no-tunnel-health-check      Disable periodic quick tunnel health probes',
+    '      --quick                       Use an ephemeral quick tunnel instead of a saved named tunnel',
+    '      --mode <mode>                 Approval mode: turbo, review, default, auto (also --mode=<mode>)',
     '      --fast                        Skip startup crossing animation (alias: --no-animation)',
+    '      --tunnel-health-interval <s>  Quick-tunnel probe interval in seconds (default: 30; 0 disables)',
+    '      --no-tunnel-health-check      Disable periodic quick-tunnel health probing',
+    '      --tunnel-protocol <proto>     Cloudflared protocol: auto, quic, http2',
     '  -h, --help                        Show this help message and exit',
     '',
     'Environment:',
     '  BRIDGE_PORT                       Default local MCP port (overridden by --port / -p)',
     '  BRIDGE_TOKEN                      Custom Bearer authentication token',
     '  BRIDGE_HOST                       Bind host for local MCP server (default: 127.0.0.1)',
-    '  BRIDGE_TUNNEL_HEALTH_INTERVAL_MS  Quick tunnel probe interval in ms (default: 30000, 0=off)',
+    '  BRIDGE_TUNNEL_HEALTH_INTERVAL_MS  Quick-tunnel health probe interval in ms (0 disables)',
+    '  BRIDGE_TUNNEL_PROTOCOL            Cloudflared protocol (overridden by --tunnel-protocol)',
     ''
   ].join('\n');
 }

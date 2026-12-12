@@ -34,7 +34,7 @@ const {
   choosePort: resolveBridgePort
 } = require('./cli-port');
 const { ensureCloudflaredBinary } = require('./cloudflared');
-const { createTunnelManager } = require('./tunnel-manager');
+const { createTunnelManager, parseTunnelCliOptions } = require('./tunnel-manager');
 
 // Lando Norris Signature LN4 Palette (#D2FF00 + Charcoal Grays)
 const C = {
@@ -446,8 +446,8 @@ let cliOptions;
 try {
   cliOptions = parseCliArgs(process.argv.slice(2), process.env);
 } catch (err) {
-  const errTag = /port/i.test(err.message) ? '● [INVALID PORT] ' : '● [INVALID OPTION] ';
-  console.error('\n' + C.redBold + errTag + C.reset + err.message + '\n');
+  const label = err && err.code === 'INVALID_PORT' ? 'INVALID PORT' : 'INVALID OPTION';
+  console.error('\n' + C.redBold + `● [${label}] ` + C.reset + err.message + '\n');
   process.exit(1);
 }
 if (cliOptions.showHelp) {
@@ -455,10 +455,18 @@ if (cliOptions.showHelp) {
   process.exit(0);
 }
 
+let tunnelCliOptions;
+try {
+  tunnelCliOptions = parseTunnelCliOptions(process.argv.slice(2), process.env);
+} catch (err) {
+  console.error('\n' + C.redBold + '● [INVALID OPTION] ' + C.reset + err.message + '\n');
+  process.exit(1);
+}
+
 const isLaunchFromBat = cliOptions.isLaunchFromBat;
 const subcommand = cliOptions.subcommand;
 const bridgeConfig = readBridgeConfig();
-const useNamedTunnel = Boolean(bridgeConfig.tunnelToken);
+const useNamedTunnel = !cliOptions.quickTunnel && Boolean(bridgeConfig.tunnelToken);
 let activeProjectDir = cliOptions.projectArg ? path.resolve(cliOptions.projectArg) : null;
 let mcpTunnelUrl = '';
 // Numeric semver compare: >0 if a is newer than b. Pre-release tags count as older.
@@ -3339,7 +3347,7 @@ async function startBridge() {
     }
     const maxFallbackPort = Math.min(65535, targetPort + FALLBACK_PORT_COUNT);
     const busyHint = useNamedTunnel
-      ? `Your named tunnel points to localhost:${targetPort}. Stop that program, then start Bridge again.`
+      ? `Your named tunnel points to localhost:${targetPort}. Stop that program, pass --port <port>, or use --quick for an ephemeral tunnel.`
       : cliOptions.explicitPort
         ? 'Stop that program, or start Bridge with a different --port.'
         : `No free port found between ${targetPort} and ${maxFallbackPort}.`;
@@ -3407,15 +3415,16 @@ async function startBridge() {
   tunnelManager = createTunnelManager({
     getCloudflaredBin: () => activeCloudflaredBin,
     useNamedTunnel,
-    tunnelToken: bridgeConfig.tunnelToken,
-    fixedPublicUrl: bridgeConfig.publicUrl,
+    tunnelToken: useNamedTunnel ? bridgeConfig.tunnelToken : '',
+    fixedPublicUrl: useNamedTunnel ? bridgeConfig.publicUrl : '',
     getConnectHost: () => bridgeHosts.connectHost,
     getTunnelTargetHost: () => bridgeHosts.connectHost,
     getPort: () => bridgePort,
     getAuthToken: () => bridgeAuthToken,
     isServerOnline: () => serverStatus === 'online',
     formatHostPort,
-    healthCheckIntervalMs: cliOptions.tunnelHealthIntervalMs,
+    healthCheckIntervalMs: tunnelCliOptions.tunnelHealthIntervalMs,
+    tunnelProtocol: tunnelCliOptions.tunnelProtocol,
     killTree,
     onLog: (line) => {
       pushLog(line);
@@ -4315,7 +4324,7 @@ if (subcommand === 'rotate-token') {
     console.error('\n' + C.redBold + '● [SETUP ERROR] ' + C.reset + err.message);
     process.exit(1);
   });
-} else if (bridgeConfig.tunnelToken && !isValidPublicUrl(bridgeConfig.publicUrl)) {
+} else if (useNamedTunnel && !isValidPublicUrl(bridgeConfig.publicUrl)) {
   console.error('\n' + C.redBold + '● [CONFIG ERROR] ' + C.reset + 'A tunnel token is saved but the public URL is missing or invalid.');
   console.error(C.slate + 'Run `bridge setup` to add the fixed https:// URL.' + C.reset + '\n');
   process.exit(1);
