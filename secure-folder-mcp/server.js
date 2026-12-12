@@ -1789,7 +1789,12 @@ const HARD_MAX_CMD_OUTPUT_CHARS = 200000;
 let rgUnavailable = false;
 
 function truncateCommandOutput(text, maxChars = DEFAULT_MAX_CMD_OUTPUT_CHARS) {
-  const limit = Math.max(0, Number(maxChars) || 0);
+  const raw = (maxChars === undefined || maxChars === null || maxChars === '')
+    ? DEFAULT_MAX_CMD_OUTPUT_CHARS
+    : Number(maxChars);
+  const limit = Number.isFinite(raw)
+    ? Math.min(HARD_MAX_CMD_OUTPUT_CHARS, Math.max(0, Math.floor(raw)))
+    : DEFAULT_MAX_CMD_OUTPUT_CHARS;
   if (!text || text.length <= limit + 200) return text;
   const headLen = Math.floor(limit * 0.35);
   const tailLen = Math.max(0, limit - headLen);
@@ -2665,10 +2670,13 @@ async function handleToolCall(name, args) {
       if (!query || typeof query !== 'string') throw new Error('query parameter is required.');
 
       let regex = null;
-      try {
-        regex = new RegExp(query);
-      } catch (e) {
-        regex = null; // Fall back to literal substring match if query is not a valid regex.
+      const unsafeJsRegex = query.length > 200 || /(\([^)]*[+*][^)]*\))[+*?{]/.test(query);
+      if (!unsafeJsRegex) {
+        try {
+          regex = new RegExp(query);
+        } catch (e) {
+          regex = null; // Fall back to literal substring match if query is not a valid regex.
+        }
       }
       const lineMatches = (line) => (regex ? regex.test(line) : line.includes(query));
 
@@ -2698,8 +2706,15 @@ async function handleToolCall(name, args) {
 
       if (!stat.isDirectory()) throw new Error(`"${targetRel}" is not a file or directory.`);
 
-      let realResolved = resolved;
-      try { realResolved = await fs.promises.realpath(resolved); } catch (e) {}
+      const realRoot = await fs.promises.realpath(rootDir).catch(() => rootDir);
+      const realResolved = await fs.promises.realpath(resolved);
+      if (!isInsideRoot(realResolved)) {
+        throw new Error('Access denied: path escapes project root.');
+      }
+      const relTarget = path.relative(realRoot, realResolved) || '.';
+      if (relTarget.startsWith('..') || path.isAbsolute(relTarget)) {
+        throw new Error('Access denied: path escapes project root.');
+      }
 
       // Fast path: use ripgrep (rg) asynchronously when available (10-50x faster, non-blocking, respects .gitignore).
       const searchWithRipgrep = (fixedStrings = false) => new Promise((resolveRg) => {
@@ -2707,7 +2722,6 @@ async function handleToolCall(name, args) {
           resolveRg({ fallback: true });
           return;
         }
-        const relTarget = path.relative(rootDir, realResolved) || '.';
         const rgArgs = [
           '--no-heading',
           '--line-number',
@@ -2716,6 +2730,8 @@ async function handleToolCall(name, args) {
           '--color=never',
           '--no-follow',
           '--max-count=10',
+          '--max-columns=1000',
+          '--max-columns-preview',
           `--max-filesize=${MAX_SEARCH_FILE_BYTES}`
         ];
         if (extFilter) {
@@ -2742,7 +2758,7 @@ async function handleToolCall(name, args) {
         let proc;
         try {
           proc = spawn('rg', rgArgs, {
-            cwd: rootDir,
+            cwd: realRoot,
             stdio: ['ignore', 'pipe', 'pipe'],
             windowsHide: true
           });
@@ -2767,7 +2783,8 @@ async function handleToolCall(name, args) {
 
         const timer = setTimeout(() => {
           killedEarly = true;
-          try { proc.kill(); } catch (e) {}
+          try { proc.stdout.destroy(); } catch (e) {}
+          try { killProcessTree(proc); } catch (e) {}
           done({ matches });
         }, 15000);
 
@@ -2777,7 +2794,7 @@ async function handleToolCall(name, args) {
           if (!m) return;
           const rel = m[1].replace(/\\/g, '/').replace(/^\.\//, '');
           if (isSensitiveName(path.basename(rel))) return;
-          const abs = path.resolve(rootDir, rel);
+          const abs = path.resolve(realRoot, rel);
           if (!isInsideRoot(abs)) return;
           if (process.platform === 'win32') {
             try { if (!isInsideRoot(fs.realpathSync(abs))) return; } catch (e) { return; }
@@ -2786,7 +2803,7 @@ async function handleToolCall(name, args) {
           if (matches.length >= MAX_MATCHES) {
             killedEarly = true;
             try { proc.stdout.destroy(); } catch (e) {}
-            try { proc.kill(); } catch (e) {}
+            try { killProcessTree(proc); } catch (e) {}
           }
         };
 
@@ -2811,7 +2828,9 @@ async function handleToolCall(name, args) {
         proc.on('close', (code) => {
           if (!killedEarly && buf) processLine(buf);
           if (!killedEarly && code === 2 && !fixedStrings && matches.length === 0 && /regex parse error/i.test(stderrBuf)) {
-            done({ retryFixed: true });
+            // If it's a valid JS regex (e.g., lookaround) that Rust regex rejects, use JS fallback;
+            // otherwise retry ripgrep as a literal fixed-string search.
+            done(regex ? { fallback: true } : { retryFixed: true });
             return;
           }
           if (!killedEarly && code !== 0 && code !== 1 && matches.length === 0) {
@@ -3062,15 +3081,18 @@ function verifyAuth(req, url) {
 const GZIP_MIN_BYTES = 1024;
 const SSE_UPGRADE_DELAY_MS = (() => {
   const raw = process.env.BRIDGE_SSE_DELAY_MS;
-  if (raw !== undefined && String(raw).trim() !== '') {
-    const n = parseInt(raw, 10);
-    if (Number.isFinite(n) && n >= 0) return n;
+  if (raw !== undefined) {
+    const text = String(raw).trim();
+    if (/^\d+$/.test(text)) {
+      const n = Number(text);
+      if (Number.isSafeInteger(n) && n >= 0) return Math.min(n, 60000);
+    }
   }
   return 2000;
 })();
 
 function sendJsonResponse(req, res, statusCode, payload, extraHeaders = {}) {
-  if (res.headersSent || res.writableEnded || res.destroyed) return;
+  if (res.headersSent || res.writableEnded || res.destroyed || (res.socket && res.socket.destroyed)) return;
   const body = typeof payload === 'string' ? payload : JSON.stringify(payload);
   const rawBuf = Buffer.from(body, 'utf8');
   const acceptEncoding = String((req && req.headers && req.headers['accept-encoding']) || '');
@@ -3080,22 +3102,22 @@ function sendJsonResponse(req, res, statusCode, payload, extraHeaders = {}) {
 
   if (canGzip) {
     zlib.gzip(rawBuf, { level: 6 }, (err, compressed) => {
-      if (res.headersSent || res.writableEnded || res.destroyed) return;
+      if (res.headersSent || res.writableEnded || res.destroyed || (res.socket && res.socket.destroyed)) return;
       if (err || !compressed || compressed.length >= rawBuf.length) {
         res.writeHead(statusCode, {
+          ...extraHeaders,
           'Content-Type': 'application/json',
-          'Content-Length': rawBuf.length,
-          ...extraHeaders
+          'Content-Length': rawBuf.length
         });
         res.end(rawBuf);
         return;
       }
       res.writeHead(statusCode, {
+        ...extraHeaders,
         'Content-Type': 'application/json',
         'Content-Encoding': 'gzip',
         'Vary': 'Accept-Encoding',
-        'Content-Length': compressed.length,
-        ...extraHeaders
+        'Content-Length': compressed.length
       });
       res.end(compressed);
     });
@@ -3103,9 +3125,9 @@ function sendJsonResponse(req, res, statusCode, payload, extraHeaders = {}) {
   }
 
   res.writeHead(statusCode, {
+    ...extraHeaders,
     'Content-Type': 'application/json',
-    'Content-Length': rawBuf.length,
-    ...extraHeaders
+    'Content-Length': rawBuf.length
   });
   res.end(rawBuf);
 }
@@ -3408,8 +3430,9 @@ function startHttpServer(port) {
         // does not drop long commands at ~100s (HTTP 524). Fast calls (< SSE_UPGRADE_DELAY_MS)
         // skip SSE entirely and return a gzip-compressed application/json reply with zero
         // 2KB flush padding.
-        const acceptHeader = String(req.headers.accept || '');
-        const acceptsSse = acceptHeader.includes('text/event-stream');
+        const acceptHeader = String(req.headers.accept || '').toLowerCase();
+        const acceptsSse = acceptHeader.includes('text/event-stream')
+          && !/text\/event-stream\s*;\s*q\s*=\s*0(?:\.0+)?\b/.test(acceptHeader);
         const acceptsJson = !acceptHeader || acceptHeader.includes('application/json') || acceptHeader.includes('*/*');
         const canUpgradeToSse = acceptsSse && !isLegacySseSession && msg && msg.method === 'tools/call' && msg.id !== undefined;
 
